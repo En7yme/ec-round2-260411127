@@ -27,6 +27,8 @@
 #include "stdio.h"
 #include "arm.h"
 #include "stdlib.h"
+#include "bsp_usb_hid.h"
+#include "protocol.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,7 +49,9 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+volatile uint8_t tx_heartbeat_flag = 0;
+volatile uint8_t tx_heartbeat_seq = 0;
+uint16_t heartbeat_timeout_cnt = 0; // 超时计数器
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -73,13 +77,6 @@ typedef struct{
   void (*f)(void);
 } StateMachine;
 
-//状态机的枚举
-typedef enum{
-  STATE_ANTO=0,
-  STATE_MANUAL,
-  STATE_RETURN,
-  STATE_FAULT
-} Sys_State;
 
 //状态机数组
 StateMachine state_tab[4]={
@@ -88,7 +85,7 @@ StateMachine state_tab[4]={
   {State_return},
   {State_fault}
 };
-Sys_State current_sys_state=STATE_RETURN;//定义当前系统状态 初始为回零状态
+Sys_State current_sys_state=STATE_MANUAL;//定义当前系统状态 
 /* USER CODE END 0 */
 
 /**
@@ -125,8 +122,8 @@ int main(void)
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
-  Base_Init();
   Arm_Init();
+  Arm_SetTarget(0, 450, 450, 0);
   HAL_TIM_Base_Start_IT(&htim3);//开启时基
   /* USER CODE END 2 */
 
@@ -137,13 +134,36 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    //===
+    
+    Protocol_ParseRx();
+    // 心跳后台重试发送
+    if (tx_heartbeat_flag) {
+        uint8_t tx_hb[64] = {0};
+        tx_hb[0] = 0xA5;
+        tx_hb[1] = 0x23;
+        tx_hb[2] = 1; 
+        tx_hb[3] = tx_heartbeat_seq;
+        tx_hb[4] = CRC8_Calc(tx_hb, 4);
+        
+        // 只有发送成功才清除标志位
+        if (USBD_CUSTOM_HID_SendReport(&hUsbDeviceFS, tx_hb, 64) == USBD_OK) {
+            tx_heartbeat_flag = 0; 
+        }
+    }
+
     if(f_1ms){
       tick++;
       f_1ms=0;
+      // 【后台任务】解析上位机指令
 
       if(tick%1000==0){//LED以1Hz闪烁
-        HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);
+      //   HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);
+        heartbeat_timeout_cnt++;
+        if (heartbeat_timeout_cnt >= 3) {
+            // 连续 3 秒没收到心跳，进入安全态
+            current_sys_state = STATE_FAULT;
+            // status_bit 的 bit5（指令超时）置 1
+        }
       }
       //每1ms要执行的-------------------
 
@@ -153,51 +173,45 @@ int main(void)
       
       //200Hz插补周期-------------------
       if(tick%5==0){
-      //------------测试运行的代码
-      //   Arm_Update();
+        Arm_Update();
 
-      //   static uint8_t test_step = 0;
-      //   static uint16_t step_timer = 0;
-      //   step_timer += 5;
-
-      //   // --- 动作 0：全部回中 (持续 2 秒) ---
-      //   if(test_step == 0) {
-      //       if(step_timer >= 2000) {
-      //           // 1~3号走 S 曲线，底座转动（假设要往正方向转）
-      //           Arm_SetTarget(450, -450, 0); 
-                
-      //           // 调用底座：相对转 0度，最大速度偏移给 80（大概 80*5 = 400us）
-      //           // 如果你希望底座只在这个动作转 1 圈，可以通过校准得到角度值
-      //           // 但我们现在只是演示，让它在这个 1.2 秒的动作里转一下
-      //           Base_MoveAngle(360, 80); 
-                
-      //           test_step = 1;
-      //           step_timer = 0;
-      //       }
-      //   }
-      //   // --- 动作 1：大角度展开 (持续 2 秒) ---
-      //   else if(test_step == 1) {
-      //       if(step_timer >= 2000) {
-      //           Arm_SetTarget(0, 0, 900);    
-      //           Base_MoveAngle(-360, 80); // 反转回来
-                
-      //           test_step = 2;
-      //           step_timer = 0;
-      //       }
-      //   }
       } 
       //----------------------------------------------
 
       //50Hz状态上报--------------------
       if(tick%20==0){
 
+        // 根据状态机设置状态位
+        uint8_t status_bit = 0x00; //手动为0
+        if (current_sys_state == STATE_AUTO) status_bit |= 0x01;
+        if (current_sys_state == STATE_FAULT) status_bit |= 0x04;
+
+        int16_t q0_a, q1_a, q2_a, q3_a;
+        int16_t q0_t, q1_t, q2_t, q3_t;
+        
+        // 直接从 arm.c 拿数据
+        Arm_GetActPos(&q0_a, &q1_a, &q2_a, &q3_a);
+        Arm_GetTgtPos(&q0_t, &q1_t, &q2_t, &q3_t);
+
+        //数据发送
+        uint8_t tx_buffer[30];
+        Protocol_PackStatus(tx_buffer, 
+          q0_a, q1_a, q2_a, q3_a,
+          q0_t, q1_t, q2_t, q3_t,
+          0, status_bit);
+        
+        USB_SendData(tx_buffer, 23);
+
         //按键翻转LED
-        uint8_t current_key=HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_7);
+        uint8_t current_key=HAL_GPIO_ReadPin(USERKEY_GPIO_Port, USERKEY_Pin);
         if(current_key==GPIO_PIN_RESET && key_state==GPIO_PIN_SET){//下降沿
           HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);
         }
         key_state=current_key;
-      }//------------------------------
+        //------------------------------
+
+      }
+      
     
     }
   }

@@ -42,6 +42,18 @@ extern "C" {
 /* Exported constants --------------------------------------------------------*/
 /* USER CODE BEGIN EC */
 
+
+// 定义状态机枚举
+typedef enum {
+  STATE_AUTO = 0,
+  STATE_MANUAL,
+  STATE_RETURN,
+  STATE_FAULT
+} Sys_State;
+
+// 声明全局状态变量
+extern Sys_State current_sys_state;
+
 /* USER CODE END EC */
 
 /* Exported macro ------------------------------------------------------------*/
@@ -57,8 +69,10 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define CHECK_Pin GPIO_PIN_0
-#define CHECK_GPIO_Port GPIOA
+#define CHECK_Pin GPIO_PIN_13
+#define CHECK_GPIO_Port GPIOC
+#define USERKEY_Pin GPIO_PIN_0
+#define USERKEY_GPIO_Port GPIOA
 
 /* USER CODE BEGIN Private defines */
 

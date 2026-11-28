@@ -1,4 +1,5 @@
 #include "arm.h"
+#include "stm32f4xx_hal_tim.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
@@ -15,108 +16,50 @@
 #define SERVO_ANG_MIN -900.0f
 #define SERVO_ANG_MAX 900.0f
 
-
+#define MAX_BASE_SPEED_OFFSET 70.0f //底座的最大允许速度偏移（保护机械结构）
+#define BASE_MAX_STEP_ANGLE 12.0f //设定全速下，每5ms转过的角度
 
 extern TIM_HandleTypeDef htim4;
 
-float global_p=0.0f;
-// ==========================================
-// 第一部分：底座（0号 360度舵机）单独封装
-// ==========================================
-// 底座（360度舵机）变量
-typedef struct {
+//----------内部变量定义----------------------------------------------------
+
+typedef struct {//0号舵机 底座
     int16_t target_angle;
     int16_t current_angle; // 软件积分的开环角度（估算值）
-    float start_pulse;
-    float max_speed_offset; // 比如 50 表示最大速度时脉宽偏移 50*5=250us
-    uint8_t is_moving;
 } Base360_t;
 
 Base360_t base360;
 
-void Base_Init(void) {
-    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 1500); // 上电停止
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
-    base360.current_angle = 0;
-    base360.is_moving = 0;
-} 
-
-// 启动底座转动 (angle是相对当前的角度，max_speed_offset控制最大速度 1~100)
-void Base_MoveAngle(int16_t angle, float max_speed_offset) {
-    base360.target_angle = angle; 
-    base360.max_speed_offset = max_speed_offset;
-    if(angle != 0) base360.is_moving = 1;
-}
-
-//p 是总进度 0.0~1.0
-void Base_Update(float p) {
-    if (!base360.is_moving) return;
-
-    // 如果运动结束
-    if (p >= 1.0f) {
-        __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 1500); // 刹停
-        base360.is_moving = 0;
-        return;
-    }
-
-    // 1. 计算速度因子 v_f (即 6p(1-p))，保证它在 0~1.5 之间变化
-    float v_f = 6.0f * p * (1.0f - p);
-
-    // 2. 决定转动方向
-    float dir = (base360.target_angle > 0) ? 1.0f : -1.0f;
-    // 如果你的底座目标角极小，可能就是原地不动
-
-    // 3. 计算当前脉宽偏移
-    // 因为 360 舵机 1500 是停，1500 + 偏置是转。我们用 v_f 缩放最大速度
-    float offset = base360.max_speed_offset * v_f * dir;
-    
-    // 防止死区（如果偏移太小，舵机不转，直接滤掉）
-    if (fabs(offset) < 2.0f) offset = 0.0f;
-
-    // 4. 写入寄存器
-    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, (uint16_t)(1500.0f + offset));
-}
-
-// ==========================================
-// 第二部分：肩、肘、夹爪（1~3号 180度舵机）
-// ==========================================
+//1-3号舵机结构体
 typedef struct {
     float start_pulse;
     float target_pulse;
     float current_pulse;
-    
     float total_diff; //脉宽总差值
-    uint16_t total_steps;//总步数
-    uint16_t current_step;
 
     uint8_t pwm_ch;//通道
+
+    int16_t target_angle;  // 目标角度 (0.1度)  用于状态上报
+    int16_t current_angle; // 当前角度 (0.1度)  用于状态上报
 } Joint180_t;
 
 Joint180_t arm180[3]; // 索引 0=肩(Ch2), 1=肘(Ch3), 2=夹爪(Ch4)
 
+//---------------------------------------------------------------------------
+//-------=全局插补控制变量------------------------
 
-void Arm_Init(void) {
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);//肩
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);//肘
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);//夹爪
-    
-    // 初始化肩、肘      
-    for(int i=0; i<2; i++) {
-        if(i==0) arm180[i].pwm_ch = TIM_CHANNEL_2;
-        else arm180[i].pwm_ch = TIM_CHANNEL_3;
-        arm180[i].current_pulse = SERVO_TO_PULSE_MID;
-    }
-    
-    // 初始化夹爪 
-    arm180[2].pwm_ch = TIM_CHANNEL_4;
-    arm180[2].current_pulse = GRIPPER_PULSE_MIN;
-}
+uint16_t total_steps=0;//总步数
+uint16_t current_step=0;//当前走了几步
+float base_speed_offset=0.0f; // 底座的基准速度偏移
+float base_dir=1.0f;
+
+//----------------------------------------------
+//--------------映射函数-------------------------------------------------------------------------------
 
 float shder_and_el_to_Servo(float angle){
     // 软限位钳位
     if(angle < SERVO_ANG_MIN) angle = SERVO_ANG_MIN;
     if(angle > SERVO_ANG_MAX) angle = SERVO_ANG_MAX;
-    
     return (angle*SERVO_TO_PULSE_K + SERVO_TO_PULSE_MID);
 }
 
@@ -129,89 +72,164 @@ float Gripper_To_Servo(float gripper_angle) {
     return (gripper_angle/GRIPPER_ANG_MAX*(GRIPPER_PULSE_MAX-GRIPPER_PULSE_MIN) + GRIPPER_PULSE_MIN);
 }
 
-// 自动模式下发目标角度  软限位钳位之后就把角度映射成脉宽，便于armupdata()进行插补和速度规划
-void Arm_SetTarget(int16_t q1_shoulder, int16_t q2_elbow, int16_t q3_gripper) {
-    int16_t targets[3] = {q1_shoulder, q2_elbow, q3_gripper};
+//--------------------------------------------------------------------------------------------------------
+//------------------------对外接口 插补控制计算--------------------------------------------------
+
+
+void Arm_Init(void) {
+    //启动启动启动启动！
+    HAL_TIM_PWM_Start(&htim4,TIM_CHANNEL_1);//底座
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);//肩
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);//肘
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);//夹爪
     
-    // 1. 计算各个轴的目标脉宽
+    // 初始化
+
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 1500); // 底座不动
+
+    for(int i=0; i<2; i++) {//肩 肘
+        if(i==0) arm180[i].pwm_ch = TIM_CHANNEL_2;
+        else arm180[i].pwm_ch = TIM_CHANNEL_3;
+        arm180[i].current_pulse = SERVO_TO_PULSE_MID;
+        arm180[i].current_angle = 0;
+    }
+    
+    // 夹爪 
+    arm180[2].pwm_ch = TIM_CHANNEL_4;
+    arm180[2].current_pulse = GRIPPER_PULSE_MIN;
+    arm180[2].current_angle = 0;
+
+    //底座
+    base360.current_angle = 0;
+    base360.target_angle = 0;
+}
+
+
+
+// 自动模式下发目标角度  软限位钳位之后就把角度映射成脉宽，便于armupdata()进行插补和速度规划
+void Arm_SetTarget(int16_t q0_base, int16_t q1_shoulder, int16_t q2_elbow, int16_t q3_gripper) {
+    
+    //===========处理123号舵机 肩 肘 夹爪====================================
+    int16_t targets[3] = {q1_shoulder, q2_elbow, q3_gripper};
+    float max_diff_123 = 0.0f; // 记录 123 轴中最大的脉宽差
+    
     for(int i=0; i<3; i++) {
+        // 限位
+        if(i==2) {
+            if(targets[i] < GRIPPER_PULSE_MIN) targets[i] = GRIPPER_ANG_MIN;
+            if(targets[i] > GRIPPER_ANG_MAX) targets[i] = GRIPPER_ANG_MAX;
+        } else {
+            if(targets[i] < SERVO_ANG_MIN) targets[i] = SERVO_ANG_MIN;
+            if(targets[i] > SERVO_ANG_MAX) targets[i] = SERVO_ANG_MAX;
+        }
+
         
-        // 记录起始脉宽
+        arm180[i].target_angle = targets[i];
         arm180[i].start_pulse = arm180[i].current_pulse;
         
-        // 角度转目标脉宽
-        if(i == 2) {
-            arm180[i].target_pulse = Gripper_To_Servo((float)targets[i]);
-        } else {
-            arm180[i].target_pulse = shder_and_el_to_Servo((float)targets[i]);
-        }
+        //软限位钳位之后就把角度映射成脉宽，便于armupdata()进行插补和速度规划
+        if(i==2) arm180[i].target_pulse = Gripper_To_Servo(targets[i]);
+        else     arm180[i].target_pulse = shder_and_el_to_Servo(targets[i]);
         
-        // 计算脉宽差值
         arm180[i].total_diff = arm180[i].target_pulse - arm180[i].start_pulse;
+        
+        float diff = fabs(arm180[i].total_diff);
+        if(diff > max_diff_123) max_diff_123 = diff;
+    }
+
+    // ================= 处理 0 号舵机 底座 =================
+    base360.target_angle = q0_base;
+    float base_diff = base360.target_angle - base360.current_angle; // 剩余要转的角度差
+    
+    if (fabs(base_diff) < 5.0f) { // 误差极小(0.5度)，不动
+        base_dir = 0.0f;
+        base_speed_offset = 0.0f;
+    } else {
+        base_dir = (base_diff > 0) ? 1.0f : -1.0f;
+    }
+
+    // ================= 动态规划总步数  =================
+    // A. 123轴需要的步数 (按每步最大 2us 脉宽变化算)
+    uint16_t steps_123 = (uint16_t)(max_diff_123 / 2.0f);
+    
+    // B. 底座需要的步数 (按底座全速允许的最大单步角度算)
+    uint16_t steps_base = (uint16_t)(fabs(base_diff) / BASE_MAX_STEP_ANGLE);
+    
+    // C. 取两者的最大值作为总步数，确保无论谁走得更远，都有足够的时间走完
+    total_steps = (steps_123 > steps_base) ? steps_123 : steps_base;
+    if(total_steps < 20) total_steps = 20; // 保底至少走 100ms
+    current_step = 0;
+
+    // ================= 动态计算底座速度偏移 =================
+    if (base_dir != 0.0f) {
+        // 核心公式：为了在 total_steps 内走完 base_diff，需要的平均速度偏移量
+        // 根据之前的假设：每步最大走 BASE_MAX_STEP_ANGLE 时，偏移为 MAX_BASE_SPEED_OFFSET
+        // 并且 S 曲线中，速度因子 v_f 的平均值约为 1.0（最大值1.5）
+        float raw_offset = (fabs(base_diff) * MAX_BASE_SPEED_OFFSET) / (BASE_MAX_STEP_ANGLE * (float)total_steps);
+        
+        // 安全限幅（绝对不能超过硬件限制）
+        if (raw_offset > MAX_BASE_SPEED_OFFSET) {
+            raw_offset = MAX_BASE_SPEED_OFFSET;
+        }
+        base_speed_offset = raw_offset;
     }
     
-    // 2. 找出所有轴里，脉宽跨度最大的那个（用于决定总步数）
-    float max_pulse_diff = 0.0f;
-    for(int i=0; i<3; i++) {
-        float abs_diff = fabs(arm180[i].total_diff);
-        if(abs_diff > max_pulse_diff) max_pulse_diff = abs_diff;
-    }
-    
-    // 3. 核心算法：保证每拍步进 <= 2us，动态算出总步数
-    // 如果跨度是 1.5us，至少也走 1 步。
-    uint16_t calculated_steps = (uint16_t)(max_pulse_diff / 2.0f);
-    if(calculated_steps < 1) calculated_steps = 1;
-    
-    // 4. 将步数同步给所有轴（保证多轴同起同停）
-    for(int i=0; i<3; i++) {
-        arm180[i].total_steps = calculated_steps;
-        arm180[i].current_step = 0;  // 重新起步
-    }
 }
 
 // 在 5ms 定时器中调用，执行插补与PWM输出
 void Arm_Update(void) {
-    //同步global_p
-    if (arm180[0].current_step < arm180[0].total_steps) {
-        global_p = (float)arm180[0].current_step / (float)arm180[0].total_steps;
+    if (current_step >= total_steps) return;
+
+    // 计算统一的进度 p 和 S 曲线因子 f, v_f
+    float p = (float)current_step / (float)total_steps;
+    float f = (3.0f * p * p) - (2.0f * p * p * p);
+    float v_f = 6.0f * p * (1.0f - p); // 速度因子 (0 -> 1.5 -> 0)
+
+    // ================ 1. 更新底座 (360度) =====================
+    if (base_dir != 0.0f) {
+        // 当前时刻的速度偏移
+        float offset = base_speed_offset * v_f * base_dir;
+        __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, (uint16_t)(1500.0f + offset));
+        
+        // 开环积分：计算这段时间底座转了多少度
+        // offset / MAX_BASE_SPEED_OFFSET 是当前速度占最大速度的比例
+        // 乘以 BASE_MAX_STEP_ANGLE 就是当前这 5ms 转过的角度
+        base360.current_angle += (offset / MAX_BASE_SPEED_OFFSET) * BASE_MAX_STEP_ANGLE;
     } else {
-        global_p = 1.0f;
-    }
-    //1-3号舵机
-    for(int i=0; i<3; i++) {
-        // 如果还在运动过程中
-        if (arm180[i].current_step < arm180[i].total_steps) {
-            
-            // 1. 算出当前的进度百分比 (0.0 ~ 1.0)
-            float p = (float)arm180[i].current_step / (float)arm180[i].total_steps;
-            
-            // 2. S 曲线速度因子 f (3次多项式)
-            // 开头 f 接近 0，中间 f 变大，结尾 f 接近 1（注意：这里是位置插值的进度因子）
-            float f = (3.0f * p * p) - (2.0f * p * p * p); //3次平滑曲线
-            
-            // 3. 根据进度因子算出当前的绝对脉宽
-            // 这样写比累加更精准，不会产生累积误差
-            arm180[i].current_pulse = arm180[i].start_pulse + (arm180[i].total_diff * f);
-            
-            arm180[i].current_step++;
-            
-        } else {
-            // 运动结束，锁死在目标位置
-            arm180[i].current_pulse = arm180[i].target_pulse;
-        }
-        
-        // 4. 输出到硬件寄存器
-        // 考虑到定时器 1us 的分辨率，把浮点脉宽强转为整数
-        uint16_t output_pulse = (uint16_t)(arm180[i].current_pulse+0.5f);
-        
-        // 安全限幅（防止意外烧舵机）
-        if(output_pulse < 500) output_pulse = 500;
-        if(output_pulse > 2500) output_pulse = 2500;
-        
-        __HAL_TIM_SET_COMPARE(&htim4, arm180[i].pwm_ch, output_pulse);
+        __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 1500);
     }
 
-    //驱动0号舵机（底座）
-    Base_Update(global_p);
+    // ================== 2. 更新肩、肘、夹爪 (180度) ===============
+    for(int i=0; i<3; i++) {
+        arm180[i].current_pulse = arm180[i].start_pulse + (arm180[i].total_diff * f);
+        
+        // 同步更新当前角度 (反推)
+        if(i==2) arm180[i].current_angle = (int16_t)((arm180[i].current_pulse - 1200.0f) / 150.0f * 900.0f);
+        else     arm180[i].current_angle = (int16_t)((arm180[i].current_pulse - 1500.0f) / 1.111f);
+
+        __HAL_TIM_SET_COMPARE(&htim4, arm180[i].pwm_ch, (uint16_t)(arm180[i].current_pulse + 0.5f));
+    }
+
+    current_step++;
+    
+    // 结束时强制刹停底座并修正角度误差
+    if (current_step >= total_steps) {
+        __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 1500);
+        // 强制对齐目标角度，消除浮点数累积误差
+        base360.current_angle = base360.target_angle; 
+    }
 }
 
+void Arm_GetActPos(int16_t *q0, int16_t *q1, int16_t *q2, int16_t *q3) {//外部获取上报所需的实际角度
+    *q0 = (int16_t)base360.current_angle;
+    *q1 = arm180[0].current_angle;
+    *q2 = arm180[1].current_angle;
+    *q3 = arm180[2].current_angle;
+}
+
+void Arm_GetTgtPos(int16_t *q0, int16_t *q1, int16_t *q2, int16_t *q3) {//外部获取上报所需的目标角度
+    *q0 = base360.target_angle;
+    *q1 = arm180[0].target_angle;
+    *q2 = arm180[1].target_angle;
+    *q3 = arm180[2].target_angle;
+}
