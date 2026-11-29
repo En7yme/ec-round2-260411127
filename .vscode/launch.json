@@ -1,0 +1,18 @@
+{
+    "configurations": [
+        {
+            "name": "STM32_default",
+            "type": "stlinkgdbtarget",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "preBuild": "${command:st-stm32-ide-debug-launch.build}",
+            "runEntry": "main",
+            "imagesAndSymbols": [
+                {
+                    "imageFileName": "${workspaceFolder}/build/Debug/Quad_axis_roboticArm.elf"
+                }
+            ],
+            "verbose": false
+        }
+    ]
+}

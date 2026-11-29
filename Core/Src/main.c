@@ -24,9 +24,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "stdio.h"
-#include "arm.h"
-#include "stdlib.h"
+#include "app_task.h"
+#include "bsp_time.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -58,37 +57,7 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-volatile uint8_t f_1ms=0;//1ms的控制节拍
-volatile uint16_t tick=0;//计时器
-uint8_t key_state=1;//用于反转led的按键的状态 1=高电平 未按下
 
-//声明四个状态变量
-void State_auto();//自动模式
-void State_manual();//手动模式
-void State_return();//回零模式
-void State_fault();//故障模式
-
-//定义状态机结构体
-typedef struct{        
-  void (*f)(void);
-} StateMachine;
-
-//状态机的枚举
-typedef enum{
-  STATE_ANTO=0,
-  STATE_MANUAL,
-  STATE_RETURN,
-  STATE_FAULT
-} Sys_State;
-
-//状态机数组
-StateMachine state_tab[4]={
-  {State_auto},
-  {State_manual},
-  {State_return},
-  {State_fault}
-};
-Sys_State current_sys_state=STATE_RETURN;//定义当前系统状态 初始为回零状态
 /* USER CODE END 0 */
 
 /**
@@ -125,9 +94,10 @@ int main(void)
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
-  Base_Init();
-  Arm_Init();
-  HAL_TIM_Base_Start_IT(&htim3);//开启时基
+  /* 1ms 控制节拍：整个工程只有这一个时间基准（任务书 T0） */
+  HAL_TIM_Base_Start_IT(&htim3);
+
+  App_Init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -137,69 +107,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    //===
-    if(f_1ms){
-      tick++;
-      f_1ms=0;
-
-      if(tick%1000==0){//LED以1Hz闪烁
-        HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);
-      }
-      //每1ms要执行的-------------------
-
-      
-
-      //-------------------------------
-      
-      //200Hz插补周期-------------------
-      if(tick%5==0){
-      //------------测试运行的代码
-      //   Arm_Update();
-
-      //   static uint8_t test_step = 0;
-      //   static uint16_t step_timer = 0;
-      //   step_timer += 5;
-
-      //   // --- 动作 0：全部回中 (持续 2 秒) ---
-      //   if(test_step == 0) {
-      //       if(step_timer >= 2000) {
-      //           // 1~3号走 S 曲线，底座转动（假设要往正方向转）
-      //           Arm_SetTarget(450, -450, 0); 
-                
-      //           // 调用底座：相对转 0度，最大速度偏移给 80（大概 80*5 = 400us）
-      //           // 如果你希望底座只在这个动作转 1 圈，可以通过校准得到角度值
-      //           // 但我们现在只是演示，让它在这个 1.2 秒的动作里转一下
-      //           Base_MoveAngle(360, 80); 
-                
-      //           test_step = 1;
-      //           step_timer = 0;
-      //       }
-      //   }
-      //   // --- 动作 1：大角度展开 (持续 2 秒) ---
-      //   else if(test_step == 1) {
-      //       if(step_timer >= 2000) {
-      //           Arm_SetTarget(0, 0, 900);    
-      //           Base_MoveAngle(-360, 80); // 反转回来
-                
-      //           test_step = 2;
-      //           step_timer = 0;
-      //       }
-      //   }
-      } 
-      //----------------------------------------------
-
-      //50Hz状态上报--------------------
-      if(tick%20==0){
-
-        //按键翻转LED
-        uint8_t current_key=HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_7);
-        if(current_key==GPIO_PIN_RESET && key_state==GPIO_PIN_SET){//下降沿
-          HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);
-        }
-        key_state=current_key;
-      }//------------------------------
-    
-    }
+    /* 全部逻辑在 application/app_task.c 里，这里只负责不停地转 */
+    App_Loop();
   }
   /* USER CODE END 3 */
 }
@@ -250,9 +159,15 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){//1ms节拍中断
-  if(htim==&htim3){
-    f_1ms=1;//把1ms标志位置1
+/**
+  * @brief 1ms 控制节拍中断（TIM3，84MHz/84/1000 = 1kHz）
+  * @note  中断里只做一件事：计数。所有逻辑放主循环，中断里绝不调用 HAL_Delay 或 USB。
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM3)
+  {
+    Sys_Time_Tick();
   }
 }
 /* USER CODE END 4 */

@@ -8,7 +8,8 @@ cmake_minimum_required(VERSION 3.22)
 #
 
 # Setup compiler settings
-set(CMAKE_C_STANDARD 11)
+# 任务书 2.2：C17、-Wall -Wextra、Debug -Og / Release -O2
+set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
@@ -42,23 +43,61 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-# Add sources to executable
+# Add sources to executable（新增 .c 必须登记在这里，别人在干净目录才能直接构建）
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
+    # application/ 任务与行为层
+    application/app_config.h
+    application/app_task.c
+    application/app_task.h
+
+    # bsp/ 板级驱动与传输层
     bsp/arm.c
     bsp/arm.h
+    bsp/bsp_time.c
+    bsp/bsp_time.h
+    bsp/bsp_usb.h
+    bsp/bsp_usb_cdc.c
+    bsp/bsp_usb_hid.c
+    bsp/bsp_usb_hid.h
+
+    # components/ 可复用组件
+    components/protocol.c
+    components/protocol.h
+    components/ringbuf.c
+    components/ringbuf.h
+
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
+    application
     bsp
+    components
 )
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
+    CUSTOM_HID_EPIN_SIZE=0x40U
+    CUSTOM_HID_EPOUT_SIZE=0x40U
+    USBD_CUSTOMHID_OUTREPORT_BUF_SIZE=64U
+    USBD_CUSTOM_HID_REPORT_DESC_SIZE=27U
+
+    # 0 = Custom HID，1 = CDC 虚拟串口（切链路只改这一行）
+    USB_LINK_CDC=0
 )
+
+# 任务书 2.2：打开 -Wall -Wextra，鼓励处理到零警告。
+# 只加在自己的目标上，HAL 库那些厂商代码不跟着刷屏。
+target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -Wall -Wextra)
+
+# 例外：CubeMX 生成的 usbd_conf.c 里，USBD_static_malloc 用静态数组代替 malloc
+# 所以 size 用不上，USBD_static_free 是个空函数所以 p 用不上——这是 ST 模板的写法，
+# 不在 USER CODE 区、手改会被重新生成覆盖。只对这一个文件关掉 unused-parameter，
+# 不放松自己和其它文件的检查。
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/USB_DEVICE/Target/usbd_conf.c
+    PROPERTIES COMPILE_OPTIONS "-Wno-unused-parameter")
 
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
@@ -68,4 +107,5 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
 
     # Add user defined libraries
+    m
 )
