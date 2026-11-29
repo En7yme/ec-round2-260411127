@@ -1,135 +1,233 @@
 #include "protocol.h"
-#include "bsp_usb_hid.h"
-#include "arm.h"
-#include "main.h"
-#include <stdint.h>
 
-// 1. CRC8 算法（任务书附件一原版代码）
-uint8_t CRC8_Calc(uint8_t *data, uint16_t len) {
-    uint8_t crc = 0x00;
-    while (len--) {
+#include <string.h>
+
+/* 接收帧队列：解析在 Proto_FeedByte 里完成，应用层用 Proto_PopFrame 取。
+ * 队列存在的意义是把“解析”和“处理”解耦，避免在解析到一半时去改机械臂状态。 */
+#define PROTO_QUEUE_LEN   8U
+
+typedef enum {
+    RX_WAIT_SOF = 0,
+    RX_WAIT_TYPE,
+    RX_WAIT_LEN,
+    RX_WAIT_PAYLOAD,
+    RX_WAIT_CRC
+} RxState;
+
+static RxState s_state;
+static uint8_t s_type;
+static uint8_t s_len;
+static uint8_t s_idx;
+static uint8_t s_payload[PROTO_MAX_PAYLOAD];
+static uint8_t s_crc_buf[PROTO_HEADER_LEN + PROTO_MAX_PAYLOAD];
+
+static ProtoFrame s_queue[PROTO_QUEUE_LEN];
+static uint8_t s_q_head;
+static uint8_t s_q_tail;
+static uint8_t s_q_count;
+
+static void PutS16(uint8_t *p, int16_t v)
+{
+    p[0] = (uint8_t)((uint16_t)v & 0xFFU);
+    p[1] = (uint8_t)(((uint16_t)v >> 8) & 0xFFU);
+}
+
+static int16_t GetS16(const uint8_t *p)
+{
+    return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static void Queue_Push(const ProtoFrame *frame)
+{
+    if (s_q_count >= PROTO_QUEUE_LEN) {
+        /* 队列满：丢最旧的一帧，保证新指令（尤其是急停）一定能进来 */
+        s_q_tail = (uint8_t)((s_q_tail + 1U) % PROTO_QUEUE_LEN);
+        s_q_count--;
+    }
+    s_queue[s_q_head] = *frame;
+    s_q_head = (uint8_t)((s_q_head + 1U) % PROTO_QUEUE_LEN);
+    s_q_count++;
+}
+
+uint8_t Proto_Crc8(const uint8_t *data, uint16_t len)
+{
+    uint8_t crc = 0x00U;
+
+    while (len-- > 0U) {
         crc ^= *data++;
-        for (uint8_t i = 0; i < 8; i++) {
-            if (crc & 0x80) crc = (crc << 1) ^ 0x07;
-            else crc <<= 1;
+        for (uint8_t i = 0U; i < 8U; i++) {
+            crc = ((crc & 0x80U) != 0U) ? (uint8_t)((crc << 1) ^ 0x07U)
+                                        : (uint8_t)(crc << 1);
         }
     }
     return crc;
 }
 
-// 2. 打包状态上报帧 0x10 (载荷 19 字节，总长 23 字节)
-void Protocol_PackStatus(uint8_t *buffer, 
-    int16_t q1_act, int16_t q2_act, int16_t q3_act, int16_t q4_act,
-    int16_t q1_tar, int16_t q2_tar, int16_t q3_tar, int16_t q4_tar,
-    int16_t pitch, uint8_t status)
-    {
-    buffer[0] = 0xA5;       // 帧头
-    buffer[1] = 0x10;       // 帧类型
-    buffer[2] = 19;         // 载荷长度
-    
-    //小端序手动拼接字节
-    buffer[3] = q1_act & 0xFF; buffer[4] = (q1_act >> 8) & 0xFF;
-    buffer[5] = q2_act & 0xFF; buffer[6] = (q2_act >> 8) & 0xFF;
-    buffer[7] = q3_act & 0xFF; buffer[8] = (q3_act >> 8) & 0xFF;
-    buffer[9] = q4_act & 0xFF; buffer[10] = (q4_act >> 8) & 0xFF;
-    
-    buffer[11] = q1_tar & 0xFF; buffer[12] = (q1_tar >> 8) & 0xFF;
-    buffer[13] = q2_tar & 0xFF; buffer[14] = (q2_tar >> 8) & 0xFF;
-    buffer[15] = q3_tar & 0xFF; buffer[16] = (q3_tar >> 8) & 0xFF;
-    buffer[17] = q4_tar & 0xFF; buffer[18] = (q4_tar >> 8) & 0xFF;
-    
-    buffer[19] = pitch & 0xFF; buffer[20] = (pitch >> 8) & 0xFF;
-    buffer[21] = status;
-    
-    // 计算 CRC (从第 0 字节算到第 21 字节)
-    buffer[22] = CRC8_Calc(buffer, 22);
+void Proto_Reset(void)
+{
+    s_state = RX_WAIT_SOF;
+    s_type  = 0U;
+    s_len   = 0U;
+    s_idx   = 0U;
+    s_q_head = 0U;
+    s_q_tail = 0U;
+    s_q_count = 0U;
 }
 
-// 3. 接收状态机（核心：非阻塞切包）
-void Protocol_ParseRx(void) {
-    uint8_t byte;
-    static uint8_t rx_state = 0; // 0=找帧头, 1=读类型, 2=读长度, 3=读载荷, 4=读CRC
-    static uint8_t frame_type;
-    static uint8_t payload_len;
-    static uint8_t payload[64];
-    static uint8_t payload_idx = 0;
-    static uint8_t rx_buf_for_crc[70]; // 用于算 CRC
-    
-    while (USB_PopRxData(&byte)) {
-        switch (rx_state) {
-            case 0: // 找帧头
-                if (byte == 0xA5) {
-                    HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);//debug
-                    rx_buf_for_crc[0] = byte;
-                    rx_state = 1;
-                }
-                break;
-            case 1: // 读类型
-                frame_type = byte;
-                rx_buf_for_crc[1] = byte;
-                rx_state = 2;
-                break;
-            case 2: // 读长度
-                payload_len = byte;
-                rx_buf_for_crc[2] = byte;
-                payload_idx = 0;
-                if (payload_len > 32) rx_state = 0; // 非法长度直接重置
-                else if (payload_len == 0) rx_state = 4; // 无载荷
-                else rx_state = 3;
-                break;
-            case 3: // 读载荷
-                payload[payload_idx] = byte;
-                rx_buf_for_crc[3 + payload_idx] = byte;
-                payload_idx++;
-                if (payload_idx >= payload_len) rx_state = 4;
-                break;
-            case 4: // 读 CRC
-            {
-                uint8_t calc_crc = CRC8_Calc(rx_buf_for_crc, 3 + payload_len);
-                if (calc_crc == byte) {
-                    // HAL_GPIO_TogglePin(CHECK_GPIO_Port, CHECK_Pin);//debug
-                    // CRC 校验通过，处理指令
-                    extern Sys_State current_sys_state;
-                    
-                    if (frame_type == 0x20) { // 目标角度
-                        // 手动拼装字节
-                        int16_t q0 = payload[0] | (payload[1] << 8);
-                        int16_t q1 = payload[2] | (payload[3] << 8);
-                        int16_t q2 = payload[4] | (payload[5] << 8);
-                        int16_t q3 = payload[6] | (payload[7] << 8);
-
-                        current_sys_state = STATE_AUTO;
-
-                        // 传入角度
-                        Arm_SetTarget(q0,q1,q2,q3); 
-                    }
-                    else if (frame_type == 0x21) { // 模式切换
-                        current_sys_state = (Sys_State)payload[0];
-                    }
-                    else if (frame_type == 0x22) { // 急停
-                        current_sys_state = STATE_FAULT;
-                    }
-                    else if (frame_type == 0x23) { // 心跳
-                        extern volatile uint8_t tx_heartbeat_flag;
-                        extern volatile uint8_t tx_heartbeat_seq;
-                        tx_heartbeat_seq = payload[0]; 
-                        tx_heartbeat_flag = 1; // 通知主循环去发
-                        heartbeat_timeout_cnt = 0; //  收到心跳，清零超时计时器
-                    }
-                    else if (frame_type == 0x24) { // 版本查询
-                        uint8_t tx_buf[64] = {0};
-                        tx_buf[0] = 0xA5;
-                        tx_buf[1] = 0x24;
-                        tx_buf[2] = 2;
-                        tx_buf[3] = 0x01; // major
-                        tx_buf[4] = 0x00; // minor
-                        tx_buf[5] = CRC8_Calc(tx_buf, 5); 
-                        USB_SendData(tx_buf, 6); 
-}
-                }
-                rx_state = 0; // 解析完毕，重置状态等下一个帧头
-            }
-            break;
+/**
+ * @brief 逐字节解析
+ * @note  CRC 错误直接丢帧回到找帧头状态（任务书第 6 节：丢弃该帧，不回复，不计入超时）。
+ *        载荷里如果再出现 0xA5 也不会误判，因为长度是固定的，走完长度才校验 CRC。
+ */
+void Proto_FeedByte(uint8_t byte)
+{
+    switch (s_state) {
+    case RX_WAIT_SOF:
+        if (byte == PROTO_SOF) {
+            s_crc_buf[0] = byte;
+            s_state = RX_WAIT_TYPE;
+        } else if ((byte & 0xF0U) == 0x20U) {
+            /* 兼容一种上位机的写法：把帧头 0xA5 当成 HID 报告 ID 用掉了，
+             * 设备端收到的报文从"类型"字节开始（实测 ArmHost V1.1 就是这样）。
+             * 这里补一个虚拟帧头，CRC 会兜底——假帧过不了校验，不会误判。
+             * 对正常发送 A5 的上位机没有任何影响。 */
+            s_crc_buf[0] = PROTO_SOF;
+            s_type       = byte;
+            s_crc_buf[1] = byte;
+            s_state      = RX_WAIT_LEN;
         }
+        break;
+
+    case RX_WAIT_TYPE:
+        s_type = byte;
+        s_crc_buf[1] = byte;
+        s_state = RX_WAIT_LEN;
+        break;
+
+    case RX_WAIT_LEN:
+        s_len = byte;
+        s_crc_buf[2] = byte;
+        s_idx = 0U;
+        if (s_len > PROTO_MAX_PAYLOAD) {
+            s_state = RX_WAIT_SOF;          /* 长度非法，重新找帧头 */
+        } else if (s_len == 0U) {
+            s_state = RX_WAIT_CRC;
+        } else {
+            s_state = RX_WAIT_PAYLOAD;
+        }
+        break;
+
+    case RX_WAIT_PAYLOAD:
+        s_payload[s_idx] = byte;
+        s_crc_buf[PROTO_HEADER_LEN + s_idx] = byte;
+        s_idx++;
+        if (s_idx >= s_len) {
+            s_state = RX_WAIT_CRC;
+        }
+        break;
+
+    case RX_WAIT_CRC:
+        if (byte == Proto_Crc8(s_crc_buf, (uint16_t)(PROTO_HEADER_LEN + s_len))) {
+            ProtoFrame frame;
+            frame.type = s_type;
+            frame.len  = s_len;
+            (void)memcpy(frame.payload, s_payload, s_len);
+            Queue_Push(&frame);
+        }
+        s_state = RX_WAIT_SOF;
+        break;
+
+    default:
+        s_state = RX_WAIT_SOF;
+        break;
     }
+}
+
+bool Proto_PopFrame(ProtoFrame *frame)
+{
+    if (s_q_count == 0U) {
+        return false;
+    }
+    *frame = s_queue[s_q_tail];
+    s_q_tail = (uint8_t)((s_q_tail + 1U) % PROTO_QUEUE_LEN);
+    s_q_count--;
+    return true;
+}
+
+uint16_t Proto_BuildFrame(uint8_t *buf, uint8_t type, const uint8_t *payload, uint8_t len)
+{
+    if (len > PROTO_MAX_PAYLOAD) {
+        len = PROTO_MAX_PAYLOAD;
+    }
+
+    buf[0] = PROTO_SOF;
+    buf[1] = type;
+    buf[2] = len;
+    if ((payload != NULL) && (len > 0U)) {
+        (void)memcpy(&buf[PROTO_HEADER_LEN], payload, len);
+    }
+    buf[PROTO_HEADER_LEN + len] = Proto_Crc8(buf, (uint16_t)(PROTO_HEADER_LEN + len));
+
+    return (uint16_t)(PROTO_HEADER_LEN + len + 1U);
+}
+
+/**
+ * @brief 解析 0x20 目标角度帧：4×int16 角度 + uint16 duration + uint8 profile
+ * @return false 表示长度不对/类型不对，调用方应当忽略该帧
+ */
+bool Proto_DecodeTarget(const ProtoFrame *frame, int16_t q01deg[4],
+                        uint16_t *duration_ms, uint8_t *profile)
+{
+    if ((frame->type != (uint8_t)PROTO_MSG_TARGET) ||
+        (frame->len != PROTO_TARGET_PAYLOAD_LEN)) {
+        return false;
+    }
+
+    for (uint8_t i = 0U; i < 4U; i++) {
+        q01deg[i] = GetS16(&frame->payload[i * 2U]);
+    }
+    *duration_ms = (uint16_t)((uint16_t)frame->payload[8] |
+                              ((uint16_t)frame->payload[9] << 8));
+    *profile = frame->payload[10];
+
+    return true;
+}
+
+/**
+ * @brief 组 0x10 状态帧（载荷 19 字节，整帧 23 字节）
+ * @param pitch_01deg 末端实测俯仰角，没有传感器时填 0
+ * @param status      状态位，见 application 层
+ * @return 整帧长度（23）
+ */
+uint8_t Proto_BuildStatus(uint8_t *buf, const int16_t act[4], const int16_t tgt[4],
+                          int16_t pitch_01deg, uint8_t status)
+{
+    uint8_t payload[PROTO_STATUS_PAYLOAD_LEN];
+
+    for (uint8_t i = 0U; i < 4U; i++) {
+        PutS16(&payload[i * 2U], act[i]);           /* 偏移 0~7：实际角度 */
+    }
+    for (uint8_t i = 0U; i < 4U; i++) {
+        PutS16(&payload[8U + i * 2U], tgt[i]);      /* 偏移 8~15：目标角度 */
+    }
+    PutS16(&payload[16], pitch_01deg);              /* 偏移 16：俯仰角 */
+    payload[18] = status;                           /* 偏移 18：状态位 */
+
+    return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_STATUS,
+                                     payload, (uint8_t)PROTO_STATUS_PAYLOAD_LEN);
+}
+
+/* 0x24 版本应答：device 固定回 0x01 0x00（任务书 4.6） */
+uint8_t Proto_BuildVersion(uint8_t *buf)
+{
+    uint8_t payload[PROTO_VERSION_PAYLOAD_LEN] = { 0x01U, 0x00U };
+
+    return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_VERSION,
+                                     payload, (uint8_t)PROTO_VERSION_PAYLOAD_LEN);
+}
+
+/* 0x23 心跳应答：原样回发送方的序号 */
+uint8_t Proto_BuildHeartbeat(uint8_t *buf, uint8_t seq)
+{
+    return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_HEARTBEAT, &seq, 1U);
 }

@@ -84,8 +84,6 @@
 #define CUSTOM_HID_EPIN_SIZE     0x40U
 #define CUSTOM_HID_EPOUT_SIZE    0x40U
 
-#define USBD_CUSTOMHID_REPORT_BUFFER_EVENT_ENABLED
-
 /****************************************/
 /* #define for FS and HS identification */
 #define DEVICE_FS 		0
