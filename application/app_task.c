@@ -1,9 +1,30 @@
 /**
  * @file  app_task.c
- * @brief 四态状态机 + 周期调度 + 协议命令分发（任务书 T6 / T2 / T3 / 第 6 节超时表）
+ * @brief 四态状态机 + 周期调度 + 协议命令分发
  *
- * 状态迁移：
+ * ==========================================================================
+ * 这一层负责什么
+ * ==========================================================================
+ * "任务与行为层"：把协议层解出来的帧翻译成动作，把机械臂的状态翻译成上报帧。
+ * 它不碰寄存器（那是 bsp 层），也不碰 CRC（那是 components 层）。
  *
+ * ==========================================================================
+ * 调度模型
+ * ==========================================================================
+ * 整个工程只有一个时间基准：TIM3 的 1ms 中断（bsp_time.c）。
+ * App_Loop() 在主循环里被不停地调用，每次检查"距上次执行过了多久"：
+ *
+ *   200Hz（5ms）   Arm_Update()      插补一步，写 PWM          ← 任务书 T2 要求 ≥200Hz
+ *   50Hz（20ms）   App_ReportStatus() 发 0x10 状态帧           ← 协议建议 20~50Hz
+ *   1Hz（500ms 翻转）LED 闪烁                                  ← 任务书 T0
+ *   每圈           收字节、取帧、按键消抖
+ *
+ * 用"时间差 >= 周期"而不是"计数器取模"，好处是：主循环偶尔被 USB 中断拖住时，
+ * 下一次会立刻补上，不会像计数器那样永久丢拍。
+ *
+ * ==========================================================================
+ * 状态迁移
+ * ==========================================================================
  *       上电
  *        |
  *        v
@@ -18,8 +39,10 @@
  *                                        |  FAULT    |  只能 0x21=3 复位
  *                                        +-----------+
  *
- * 注意：0x21 的载荷 3 是“清除故障”命令，不是第四个状态。
- * “3 秒没收到指令/心跳”只置 bit5 并保持姿态，不进 FAULT（任务书第 6 节）。
+ * 两个容易搞错的点：
+ *  1. 0x21 的载荷 3 是"清除故障"命令，不是第四个状态；
+ *  2. "3 秒没收到指令/心跳"只置 bit5 并保持姿态，**不进 FAULT**（任务书第 6 节）。
+ *     进 FAULT 的只有两件事：急停 0x22，或 I2C 传感器失效。
  */
 #include "app_task.h"
 
@@ -47,12 +70,25 @@
  * ========================================================================== */
 #define HOST_ANGLE_OFFSET_01DEG   900
 
+/**
+ * @brief 判断某个关节是否需要做上位机坐标平移
+ * @param joint 关节编号（ArmJoint）
+ * @return true = 需要平移 90°（肩、肘）
+ *
+ * 单独抽出来，是为了让收发两个方向共用同一份判断，
+ * 避免"发的时候平移了、收的时候忘了"这种不对称的 bug。
+ */
 static bool App_JointUsesHostOffset(uint8_t joint)
 {
     return (joint == (uint8_t)ARM_JOINT_SHOULDER) || (joint == (uint8_t)ARM_JOINT_ELBOW);
 }
 
-/* 上位机坐标 -> 内部坐标 */
+/**
+ * @brief 上位机坐标 -> 内部坐标
+ * @param q 四轴角度数组，原地修改
+ *
+ * 只对肩、肘减 900（90.0°）。底座和夹爪两边约定一致，原值返回。
+ */
 static void App_HostToInternal(int16_t q[ARM_JOINT_COUNT])
 {
     for (uint8_t i = 0U; i < (uint8_t)ARM_JOINT_COUNT; i++) {
@@ -62,7 +98,14 @@ static void App_HostToInternal(int16_t q[ARM_JOINT_COUNT])
     }
 }
 
-/* 内部坐标 -> 上位机坐标（必须和上面严格对称，否则上位机会越画越偏） */
+/**
+ * @brief 内部坐标 -> 上位机坐标（App_HostToInternal 的反函数）
+ * @param joint     关节编号
+ * @param angle_01deg 内部角度
+ * @return 上位机角度
+ *
+ * 必须和 App_HostToInternal 严格对称，否则上位机屏幕上机械臂会越画越偏。
+ */
 static int16_t App_InternalToHost(uint8_t joint, int16_t angle_01deg)
 {
     if (App_JointUsesHostOffset(joint)) {
@@ -72,14 +115,16 @@ static int16_t App_InternalToHost(uint8_t joint, int16_t angle_01deg)
 }
 
 /* ---------------- 状态与命令 ---------------- */
+
+/* 系统状态机。注意这四个值不代表协议里的 0x21 载荷，两者只是恰好都有 4 个 */
 typedef enum {
-    SYS_STATE_MANUAL = 0,
-    SYS_STATE_AUTO   = 1,
-    SYS_STATE_RETURN = 2,
-    SYS_STATE_FAULT  = 3
+    SYS_STATE_MANUAL = 0,   /* 手动：接受 0x20 目标，按键可切到自动 */
+    SYS_STATE_AUTO   = 1,   /* 自动：同样接受 0x20，状态帧 bit0 置 1 */
+    SYS_STATE_RETURN = 2,   /* 回零：正在走向零位，期间不接受新目标 */
+    SYS_STATE_FAULT  = 3    /* 故障：停止输出，只能 0x21=3 退出 */
 } SysState;
 
-/* 0x21 载荷取值（任务书 4.3） */
+/* 0x21 载荷取值（任务书 4.3）。注意第 4 个是"命令"，不是状态 */
 typedef enum {
     MODE_CMD_MANUAL      = 0,
     MODE_CMD_AUTO        = 1,
@@ -87,7 +132,7 @@ typedef enum {
     MODE_CMD_CLEAR_FAULT = 3
 } ModeCmd;
 
-/* 状态位定义（任务书附件一 4.1） */
+/* 状态位定义（任务书附件一 4.1），与状态帧第 19 字节对应 */
 #define ST_AUTO          0x01U   /* bit0 1=自动 */
 #define ST_HOMING        0x02U   /* bit1 1=正在回零 */
 #define ST_FAULT         0x04U   /* bit2 1=故障态 */
@@ -96,32 +141,49 @@ typedef enum {
 #define ST_CMD_TIMEOUT   0x20U   /* bit5 1=指令/心跳超时 */
 
 /* ---------------- 运行状态 ---------------- */
-static SysState s_state;
-static uint32_t s_last_ctrl_ms;
-static uint32_t s_last_report_ms;
-static uint32_t s_last_blink_ms;
-static bool     s_led_on;
 
-static uint32_t s_last_target_ms;
-static uint32_t s_last_beat_ms;
-static bool     s_have_target;      /* 收到过 0x20 才开始判指令超时 */
-static bool     s_have_beat;        /* 收到过 0x23 才开始判心跳超时 */
-static bool     s_timed_out;        /* 当前是否处于超时保持状态 */
-static bool     s_imu_fault;
-static int16_t  s_pitch_01deg;
+/* 状态机与节拍 */
+static SysState s_state;             /* 当前系统状态 */
+static uint32_t s_last_ctrl_ms;      /* 上次执行 200Hz 任务的时刻 */
+static uint32_t s_last_report_ms;    /* 上次上报状态帧的时刻 */
+static uint32_t s_last_blink_ms;     /* 上次翻转 LED 的时刻 */
+static bool     s_led_on;            /* LED 当前亮灭 */
 
-static uint8_t  s_key_raw_prev = 1U;
-static uint8_t  s_key_stable   = 1U;
-static uint32_t s_key_change_ms;
+/* 超时判断相关 */
+static uint32_t s_last_target_ms;    /* 上次收到 0x20 的时刻 */
+static uint32_t s_last_beat_ms;      /* 上次收到 0x23 的时刻 */
+static bool     s_have_target;       /* 收到过 0x20 才开始判指令超时 */
+static bool     s_have_beat;         /* 收到过 0x23 才开始判心跳超时 */
+static bool     s_timed_out;         /* 当前是否处于超时保持状态 */
+static bool     s_imu_fault;         /* I2C 传感器是否失效（T4 用） */
+static int16_t  s_pitch_01deg;       /* 末端俯仰角，没传感器时恒为 0 */
+
+/* 按键消抖 */
+static uint8_t  s_key_raw_prev = 1U; /* 上一圈的原始电平 */
+static uint8_t  s_key_stable   = 1U; /* 消抖后的稳定电平 */
+static uint32_t s_key_change_ms;     /* 原始电平最近一次变化的时刻 */
 
 /* ---------------- 内部函数 ---------------- */
 
+/**
+ * @brief 进入故障态
+ *
+ * 顺序很重要：**先停，再改状态**。
+ * 如果先改状态再停，中间那一小段时间里机械臂还在按旧指令动，
+ * 而状态帧已经报"故障"了，上位机看到的就是"报了故障但还在动"。
+ */
 static void App_EnterFault(void)
 {
     Arm_Hold();                 /* 先停，再改状态，顺序不能反 */
     s_state = SYS_STATE_FAULT;
 }
 
+/**
+ * @brief 启动回零：四个轴回到零位并切到 RETURN 状态
+ *
+ * "回零"在这里是开环的：直接命令四个轴输出零位脉宽，靠舵机内部电位器定位，
+ * 没有限位开关。上电时也走这条路径（见 App_Init）。
+ */
 static void App_StartHoming(void)
 {
     const int16_t zero[ARM_JOINT_COUNT] = { 0, 0, 0, 0 };
@@ -130,6 +192,15 @@ static void App_StartHoming(void)
     s_state = SYS_STATE_RETURN;
 }
 
+/**
+ * @brief 处理 0x21 模式切换命令
+ * @param cmd 载荷第 0 字节（0 手动 / 1 自动 / 2 回零 / 3 清除故障）
+ *
+ * 三条规则：
+ *  1. 故障态下只认"清除故障"，其余命令一律忽略；
+ *  2. "清除故障"只在故障态下有效，正常状态下发 3 应该是无反应；
+ *  3. 回零是流程而不是状态跳转，走 App_StartHoming()。
+ */
 static void App_HandleMode(uint8_t cmd)
 {
     switch (cmd) {
@@ -163,6 +234,24 @@ static void App_HandleMode(uint8_t cmd)
     }
 }
 
+/**
+ * @brief 按帧类型分发一条完整指令
+ * @param frame 已通过 CRC 校验的帧
+ *
+ * 这是协议层与业务层之间的唯一接口：上面是"收到什么字节"，
+ * 下面开始就是"机械臂该做什么"。
+ *
+ * 各类型的处理要点：
+ *  0x20 目标：故障/回零途中直接丢弃；否则换算坐标后交给运动层
+ *  0x21 模式：交给 App_HandleMode
+ *  0x22 急停：载荷为 1 时立即进故障态
+ *  0x23 心跳：原样回发序号，并刷新超时计时
+ *  0x24 版本：回 0x01 0x00
+ *  其它类型：静默忽略（不回包，避免被未知指令牵着走）
+ *
+ * 注意 resp[] 是复用的：所有回包都组到这个缓冲区里，组完立刻发出去，
+ * 不在函数里保存指针，所以不会互相覆盖。
+ */
 static void App_HandleFrame(const ProtoFrame *frame)
 {
     uint8_t resp[PROTO_FRAME_MAX_LEN];
@@ -222,6 +311,20 @@ static void App_HandleFrame(const ProtoFrame *frame)
     }
 }
 
+/**
+ * @brief 判断指令/心跳是否超时，并在超时的那一刻停住姿态
+ * @param now 当前控制节拍（ms）
+ *
+ * 任务书第 6 节的规定是"保持当前姿态 + 置位 bit5"，**不是**进故障态。
+ * 所以这里只调一次 Arm_Hold()（在状态从"正常"翻转成"超时"的那一拍），
+ * 后续每拍都只是维持 s_timed_out = true，让上报帧带上 bit5。
+ *
+ * 为什么要区分"翻转"和"维持"：Arm_Hold() 会停掉插补，如果每拍都调，
+ * 上位机恢复发指令后机械臂也动不了——必须允许它在收到新指令后继续。
+ *
+ * 两个超时都要求"曾经收到过"（s_have_target / s_have_beat）才开始计时，
+ * 否则刚上电还没连上位机就会被误判成超时。
+ */
 static void App_CheckTimeout(uint32_t now)
 {
     bool timeout = false;
@@ -239,6 +342,22 @@ static void App_CheckTimeout(uint32_t now)
     s_timed_out = timeout;
 }
 
+/**
+ * @brief 组并发送一帧 0x10 状态上报
+ *
+ * 流程：取实际角/目标角 → 换算成上位机坐标 → 组装状态位 → 组帧 → 交给传输层。
+ *
+ * 状态位是"按当前状态逐位或上去"的写法，每一位对应一个明确的来源：
+ *  bit0 自动  ← s_state
+ *  bit1 回零  ← s_state
+ *  bit2 故障  ← s_state
+ *  bit3 运动  ← Arm_IsMoving()（插补还没结束）
+ *  bit4 IMU   ← s_imu_fault（T4 接入后才有意义）
+ *  bit5 超时  ← s_timed_out
+ *
+ * 发送失败（传输层忙）直接忽略：状态帧是周期性的，下一帧 20ms 后就来，
+ * 为了补一帧去阻塞主循环不划算。
+ */
 static void App_ReportStatus(void)
 {
     int16_t act[ARM_JOINT_COUNT];
@@ -280,6 +399,13 @@ static void App_ReportStatus(void)
         Proto_BuildStatus(buf, host_act, host_tgt, s_pitch_01deg, status));
 }
 
+/**
+ * @brief 按键按下（下降沿）时的动作：手动 <-> 自动 切换
+ *
+ * 两个例外不响应：
+ *  故障态——只能由 0x21=3 复位，按键不能越权；
+ *  回零途中——避免把回零流程打断成半路。
+ */
 static void App_OnKeyPressed(void)
 {
     if (s_state == SYS_STATE_FAULT) {
@@ -291,6 +417,16 @@ static void App_OnKeyPressed(void)
     s_state = (s_state == SYS_STATE_MANUAL) ? SYS_STATE_AUTO : SYS_STATE_MANUAL;
 }
 
+/**
+ * @brief 按键扫描与消抖（每圈调用，非阻塞）
+ *
+ * 用的是"记录原始电平变化的时刻，稳定超过 APP_KEY_DEBOUNCE_MS 才认"的算法：
+ *   - 电平一变就记下时刻并返回（不立刻认，等它稳定）；
+ *   - 如果这一圈和上一圈一样，且距上次变化已超过消抖时间，才更新稳定值；
+ *   - 只在稳定值变成 0（上拉输入，按下为低）时触发一次动作。
+ *
+ * 这样无论按键抖动多少次，一次按下只会产生一次动作。
+ */
 static void App_PollKey(void)
 {
     const uint8_t raw = (HAL_GPIO_ReadPin(USERKEY_GPIO_Port, USERKEY_Pin) == GPIO_PIN_SET)
@@ -310,6 +446,13 @@ static void App_PollKey(void)
     }
 }
 
+/**
+ * @brief LED 闪烁：正常 1Hz，故障 5Hz
+ * @param now 当前控制节拍（ms）
+ *
+ * 用闪烁频率而不是常亮/常灭来表示状态，是因为板子上只有一个用户 LED，
+ * 但"正常"和"出事了"必须远远看一眼就能分辨。
+ */
 static void App_UpdateLed(uint32_t now)
 {
     const uint32_t period = (s_state == SYS_STATE_FAULT) ? APP_LED_FAULT_BLINK_MS
@@ -325,6 +468,19 @@ static void App_UpdateLed(uint32_t now)
 
 /* ==================== 对外接口 ==================== */
 
+/**
+ * @brief 应用层初始化
+ *
+ * 顺序有讲究：
+ *  1. 先初始化传输层（环形缓冲必须先就绪，否则 USB 中断一进来就可能踩空）；
+ *  2. 复位协议解析器；
+ *  3. 初始化运动层（启动四路 PWM、输出零位）；
+ *  4. 把状态和时间戳摆到初值；
+ *  5. 最后启动回零流程。
+ *
+ * 时间戳全部取同一个 now，避免上电瞬间几个"上次执行时刻"不一致导致
+ * 第一圈就连着触发好几个周期任务。
+ */
 void App_Init(void)
 {
     USB_TRANSPORT->init();
@@ -341,6 +497,19 @@ void App_Init(void)
     App_StartHoming();
 }
 
+/**
+ * @brief 主循环任务：一次调用做一轮"收、处理、定时任务"
+ *
+ * 五个步骤，全部非阻塞：
+ *  1. 收：把传输层环形缓冲里的字节全部喂进协议解析器；
+ *  2. 处理：把解析出的完整帧逐条分发；
+ *  3. 200Hz：插补一步 + 超时判断 + 回零收尾；
+ *  4. 50Hz：上报状态帧；
+ *  5. 每圈：按键扫描 + LED。
+ *
+ * 注意第 1 步和第 2 步都是 while 循环：一次把积压的数据处理完，
+ * 但循环体里没有任何等待，所以最坏情况下也只是多转几圈，不会卡住节拍。
+ */
 void App_Loop(void)
 {
     uint8_t byte;
@@ -383,7 +552,16 @@ void App_Loop(void)
 
 /**
  * @brief 给 T4（MPU6050）预留的接口：读到俯仰角就塞进来，读失败就报 false
- * @note  现在还没有 I2C，所以没人调用它，pitch 一直是 0（任务书允许无传感器时填 0）。
+ * @param healthy     本次读取是否成功
+ * @param pitch_01deg 读到的俯仰角（0.1°）
+ *
+ * 逻辑分两支：
+ *  成功：刷新俯仰角、清掉故障标志、重置失败计时；
+ *  失败：从第一次失败开始计时，连续失败超过 APP_IMU_TIMEOUT_MS（1 秒）
+ *        就置 bit4 并进入故障态（任务书 T4 要求 1 秒内停输出）。
+ *
+ * 现在还没有 I2C，所以没人调用它，pitch 一直是 0（任务书允许无传感器时填 0）。
+ * 接 MPU6050 时，要在 200Hz 任务里每拍调用一次，否则这段保护是死代码。
  */
 void App_UpdatePitch(bool healthy, int16_t pitch_01deg)
 {

@@ -187,10 +187,15 @@ static uint8_t  s_profile;       /* 本次运动的曲线类型 */
  * 九、内部工具函数
  * ========================================================================== */
 
-/* 四舍五入。
+/**
+ * @brief 浮点四舍五入到 int16
+ * @param v 待取整的浮点数
+ * @return 最接近的整数
+ *
  * 为什么不能直接 (int16_t) 强制转换：C 的浮点转整数是"向零截断"，
  * 1.9 会变成 1、-1.9 会变成 -1，所有角度都会系统性偏小 1 个单位（0.1°），
- * 而且正负不对称。这种偏差很小但会一直存在，标定时查不出来，很恶心。 */
+ * 而且正负不对称。这种偏差很小但会一直存在，标定时查不出来，很恶心。
+ */
 static int16_t RoundToInt16(float v)
 {
     return (int16_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
@@ -661,7 +666,13 @@ void Arm_Hold(void)
     Base_ApplyOffset(0.0f);
 }
 
-/* 取当前角度（开环估算），顺序与协议帧一致 */
+/**
+ * @brief 取四轴当前角度（开环估算值）
+ * @param q01deg 输出数组，顺序为底座/肩/肘/夹爪
+ *
+ * "实际角"没有编码器可读，只能由当前脉宽反算，所以它是估算值。
+ * 状态帧 0x10 的偏移 0~7 用的就是这个数组。
+ */
 void Arm_GetActPos(int16_t q01deg[ARM_JOINT_COUNT])
 {
     for (int i = 0; i < (int)ARM_JOINT_COUNT; i++) {
@@ -669,7 +680,13 @@ void Arm_GetActPos(int16_t q01deg[ARM_JOINT_COUNT])
     }
 }
 
-/* 取目标角度（已钳位） */
+/**
+ * @brief 取四轴目标角度（已按软限位钳位）
+ * @param q01deg 输出数组，顺序同上
+ *
+ * 注意它返回的是"钳位之后"的目标，也就是机械臂真正会去的角度，
+ * 而不是上位机原始下发的值。状态帧 0x10 的偏移 8~15 用的就是这个数组。
+ */
 void Arm_GetTgtPos(int16_t q01deg[ARM_JOINT_COUNT])
 {
     for (int i = 0; i < (int)ARM_JOINT_COUNT; i++) {
@@ -677,7 +694,12 @@ void Arm_GetTgtPos(int16_t q01deg[ARM_JOINT_COUNT])
     }
 }
 
-/* 供状态帧 bit3 使用 */
+/**
+ * @brief 插补是否还在进行
+ * @return true = 正在运动（状态帧 bit3 置 1）
+ *
+ * 判断依据是 s_moving：Arm_SetTarget 置位，走到 duration 结束或 Arm_Hold 清零。
+ */
 bool Arm_IsMoving(void)
 {
     return s_moving;
