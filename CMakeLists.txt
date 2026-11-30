@@ -57,6 +57,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     bsp/bsp_time.h
     bsp/bsp_usb.h
     bsp/bsp_usb_cdc.c
+    bsp/bsp_usb_cdc.h
     bsp/bsp_usb_hid.c
     bsp/bsp_usb_hid.h
 
@@ -78,14 +79,12 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined symbols
-    CUSTOM_HID_EPIN_SIZE=0x40U
-    CUSTOM_HID_EPOUT_SIZE=0x40U
-    USBD_CUSTOMHID_OUTREPORT_BUF_SIZE=64U
-    USBD_CUSTOM_HID_REPORT_DESC_SIZE=27U
-
-    # 0 = Custom HID，1 = CDC 虚拟串口（切链路只改这一行）
-    USB_LINK_CDC=0
+    # 传输层选择：0 = Custom HID（T5b），1 = CDC 虚拟串口（T5a）
+    #
+    # 注意：这个宏只决定编译哪一套 bsp 传输层，USB 设备类（描述符、PID、类库源文件）
+    # 由 CubeMX 生成，两者必须一致。切链路 = 改这个宏 + 换对应的 CubeMX 生成文件
+    # （实际做法是切分支，见 README 2.7 节）。
+    USB_LINK_CDC=1
 )
 
 # 任务书 2.2：打开 -Wall -Wextra，鼓励处理到零警告。
