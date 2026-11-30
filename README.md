@@ -63,7 +63,7 @@ bsp/bsp_usb_cdc.c           CDC 传输层：字节流（与 HID 实现同一组�
 ```
 
 两条链路实现同一个 `UsbTransport` 接口（`init` / `rx_pop` / `send`），
-切换只改 `CMakeLists.txt` 里的 `USB_LINK_CDC=0/1`，协议层与应用层无需改动。
+协议层与应用层不感知链路差异；切换方式见 2.7 节。
 
 ### 2.2 帧格式
 
@@ -138,6 +138,20 @@ bsp/bsp_usb_cdc.c           CDC 传输层：字节流（与 HID 实现同一组�
 - **Custom HID**：一次传输固定 64 字节，帧置于报文前部、其余补 0，一次只承载一帧；
 - **CDC**：字节流，接收方按帧头同步、按长度字段切包。
 
+切换链路要同时换三样东西：`USB_LINK_CDC` 宏、CubeMX 生成的 USB 类文件、构建源文件列表。
+所以本项目用**分支**切换，而不是运行时开关（USB 设备类在枚举时由描述符固定，无法热切换）：
+
+| 分支 | 链路 | 主控枚举结果 | PID |
+|---|---|---|---|
+| `master` / `feature/usb-cdc` | CDC（T5a 必做） | STM32 Virtual COM Port | `0x0483/0x5740` |
+| `feature/usb-hid`（tag `v1-hid-working`） | Custom HID（T5b 选做） | HID 设备 | `0x0483/0x0123` |
+
+两个分支的 `components/` 与 `application/` 逐字节相同，可用下面这条命令验证"换链路协议零改动"：
+
+```bash
+git diff feature/usb-hid master -- components/ application/    # 预期无输出
+```
+
 ### 2.8 实现进度
 
 | 项目 | 状态 |
@@ -147,7 +161,7 @@ bsp/bsp_usb_cdc.c           CDC 传输层：字节流（与 HID 实现同一组�
 | T2 多轴联动与插补 | ✅ 200 Hz，阶跃/梯形/S 曲线可选 |
 | T3 标定与限位保护 | ✅ 软限位钳位、方向可配、上电输出零位 |
 | T4 I²C 姿态检测 | ⬜ 未开始 |
-| T5a CDC 虚拟串口 | ⬜ 未开始（HID 已通，协议层可直接复用） |
+| T5a CDC 虚拟串口 | ✅ 已实测（默认链路） |
 | T5b Custom HID 双向 | ✅ 已实测 |
 | T6 状态机 | ✅ 四态 + 显式复位 |
 
