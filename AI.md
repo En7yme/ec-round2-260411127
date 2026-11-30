@@ -10,7 +10,7 @@
 | 工具 | 版本 / 入口 | 大致使用时段 | 用途 |
 |---|---|---|---|
 | DeepSeek 网页版 | 对话记录另行保存（共 25449 行） | 2026-11-07 ~ 2026-11-28 | 入门答疑、工程搭建、PWM 与协议初版 |
-| DeepSeek Harness | `deepseek-flash` 模型 | 2026-11-28 ~ 2026-11-29 | 代码评审、架构重构、上位机联调排错、构建清理 |
+| DeepSeek Harness | `deepseek-flash` 模型 | 2026-11-28 ~ 2026-11-30 | 代码评审、架构重构、上位机联调排错、构建清理、双链路切换、注释补全 |
 
 只有第二项参与了本文列出的提交；第一项的产出在 `b2e2f25` 及更早的提交中。
 
@@ -26,6 +26,10 @@
 | 2026-11-29 22:44:23 | `dbce816` | `Drivers/STM32F1xx_HAL_Driver/`、`Drivers/CMSIS/Device/ST/STM32F1xx/`、`Core/**/stm32f1xx_*`、`.settings/ide.store.json` | 删除 58 个 F103 迁移遗留文件，修正 IDE 中的设备型号 | 采用 | 清洁重建 43/43 通过、0 警告；删除前后 FLASH 均为 39220 B；残留扫描无 F1 文件 |
 | 2026-11-29 22:44:24 | `e6fbd30` | `application/`、`components/`、`bsp/`、`Core/Src/main.c`、`CMakeLists.txt`、USB 回调 | 重建协议/状态机/插补三层，修复 HID 接收与上位机角度约定 | 采用 | 上位机实测四轴手动可控；心跳 533/533 回显；`0x24` 应答与任务书示例帧 `A5 24 02 01 00 4B` 逐字节一致；全量清洁编译零警告 |
 | 2026-11-29 22:45:06 | `4f5b76f` | —（合并提交） | 以 `--no-ff` 将 `feature/code-review` 合入 `master` | 采用 | `git log --graph` 可见合并节点；`git status` 与 `origin/master` 同步 |
+| 2026-11-30 00:13:04 | `fce826f` | `README.md`、`AI.md` | 补全 README 的选型/工具链/协议说明/成本清单，新建 AI 使用记录 | 采用 | 工具链版本取自本机命令输出（cmake/ninja/gcc/CubeMX）；提交时间取自 `git log`；成本取自本人采购记录 |
+| 2026-11-30 17:00:07 | `aed1b3f` | `bsp/bsp_usb_cdc.c`、`bsp/bsp_usb_cdc.h`、`USB_DEVICE/App/usbd_cdc_if.c`、`CMakeLists.txt`、CubeMX 生成文件 | 切换到 CDC 虚拟串口链路（T5a） | 采用 | 全量清洁编译 43/43、0 警告；上机实测枚举为 STM32 Virtual ComPort，`0x24` 应答、心跳、四轴手动控制、50Hz 上报均正常，上位机协议错误计数归零 |
+| 2026-11-30 17:00:08 | `ab618a7` | —（合并提交） | 将 `feature/usb-cdc` 合入 `master`，默认链路切为 CDC；同时建立 `feature/usb-hid` 对照分支 | 采用 | `git diff feature/usb-hid master -- components/ application/` 无输出（协议层与应用层零改动） |
+| 2026-11-30 17:20:47 | `0a67f61` | `components/protocol.c`、`application/app_task.c`、`bsp/arm.c` | 逐函数补充注释，便于复盘与答辩讲解 | 采用 | 全量编译 43/43、0 警告；`git diff --word-diff=porcelain` 确认无代码 token 变更 |
 
 ### 2.2 分工明细
 
@@ -35,11 +39,16 @@
 | `dbce816` | 盘点出 58 个 F1 遗留文件；核对 CMake、源码、`.vscode`、`.mxproject` 中无引用；执行 `git rm`；把 `.settings/ide.store.json` 的型号由 F103/Cortex-M3 改为 F401CCU6/Cortex-M4；清洁重建并对比 FLASH 体积 | 提出"清理 F1 残留"的需求；确认删除范围；核对 `git status` |
 | `e6fbd30` | 重建 `application/components/bsp` 三层；把插补由步数驱动改为时间驱动；实现阶跃/梯形/S 曲线、软限位、方向、底座速度同步；实现上位机 0~180° ↔ 内部 −90~+90° 换算；修复 HID 接收回调并从 `pClassData` 取整包；用逐层探针把"帧首字节被当 HID 报告 ID 吞掉"定位出来并加容错；每步做全量清洁编译 | 实测四路脉宽端点 500 / 2500 µs、底座停止点 1500 µs；确认肘关节需镜像安装；发现上位机肩/肘使用 0~180° 而固件内部为 −90~+90°；上机实测肩、肘、夹爪手动可控；排查"底座不动"并确认为机械问题（螺丝过紧） |
 | `4f5b76f` | 起草合并说明；执行 `--no-ff` 合并与推送 | 指定合并方式与完整流程；要求保留真实迭代历史 |
+| `fce826f` | 起草 README（选型理由、工具链版本、协议实现说明、成本表）与 AI.md 四栏结构 | 补充 AI.md 中 `f3f5dd7` 的分工说明与"网页版 → harness"的工具沿革；核对成本明细与器件数量 |
+| `aed1b3f` | 改 CDC 传输层（查 `TxState` + 静态发送缓冲）、在 `CDC_Receive_FS` 挂接收钩子、切 `USB_LINK_CDC=1`、更新 README 双链路说明 | 在 CubeMX 里把 USB 类改为 CDC 并重新生成；上机验证 COM 口枚举、四轴控制与协议错误计数归零 |
+| `ab618a7` | 起草合并说明、执行 `--no-ff` 合并、建立 `feature/usb-hid` 对照分支并推送 | 指定用分支切换而不是运行时开关；确认 HID 对照分支的用途 |
+| `0a67f61` | 为 `protocol.c` / `app_task.c` / `arm.c` 逐函数撰写注释（状态机、调度模型、标定与插补） | 提出"每个函数都要有注释、需要看懂整个实现过程"的要求，并确定阅读顺序 |
 
 ### 2.3 补充说明
 
 - 2026-11-29 01:44 ~ 02:39 的 HID 链路排查（多轮临时探针）没有单独提交，成果合并在 `e6fbd30` 内。
 - `f3f5dd7`对应的提交前使用deepseek网页版指导工程，尝试实现HID时BUG较多，遂改用deepseek harness优化
+- 本文件是随提交持续维护的活文档：表中所列之后若新增的提交只更新本文件，则不再单独列行；这类提交同样带 `AI:` / `Verified:` 标注，可用 `git log --grep="^AI:"` 检索。
 - 下表列出的历史提交发生在 AI 使用记录规范之前，未按 `AI:` / `Verified:` 格式标注，此处如实说明：
 
 | commit | 说明 |
