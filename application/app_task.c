@@ -57,6 +57,11 @@
 #include "mpu6050.h"
 #endif
 
+#if (APP_HAS_USART == 1)
+#include "bsp_uart.h"
+#include "usart.h"
+#endif
+
 /* ==========================================================================
  * 上位机角度约定 vs 本工程内部约定
  * ==========================================================================
@@ -569,6 +574,45 @@ static void App_ImuTask(void)
 }
 #endif
 
+#if (APP_HAS_USART == 1)
+/**
+ * @brief T0 开机自检：打印工程名、系统时钟频率、复位原因（一行）
+ *
+ * 只在 App_Init() 里调用一次。115200 下这一行约 7ms，放进主循环会吃掉
+ * 1.4 个控制周期，所以"开机打一行"是唯一正确的用法。
+ *
+ * 复位标志读完必须清掉（__HAL_RCC_CLEAR_RESET_FLAGS），
+ * 否则下次开机还会报出上一次的原因——这是新手最容易踩的坑。
+ */
+static void App_SelfTest(void)
+{
+    const char *cause = "UNKNOWN";
+
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_PORRST)) {
+        cause = "POR";      /* 上电复位 */
+    } else if (__HAL_RCC_GET_FLAG(RCC_FLAG_PINRST)) {
+        cause = "PIN";      /* 复位引脚被拉低（按了复位键） */
+    } else if (__HAL_RCC_GET_FLAG(RCC_FLAG_BORRST)) {
+        cause = "BOR";      /* 欠压复位 */
+    } else if (__HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST)) {
+        cause = "SFT";      /* 软件复位（含调试器复位） */
+    } else if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) {
+        cause = "IWDG";     /* 独立看门狗 */
+    } else if (__HAL_RCC_GET_FLAG(RCC_FLAG_WWDGRST)) {
+        cause = "WWDG";     /* 窗口看门狗 */
+    } else if (__HAL_RCC_GET_FLAG(RCC_FLAG_LPWRRST)) {
+        cause = "LPWR";     /* 低功耗唤醒 */
+    }
+
+    Bsp_Uart_Printf("[BOOT] project=%s sysclk=%luHz reset=%s\r\n",
+                    APP_PROJECT_NAME,
+                    (unsigned long)HAL_RCC_GetSysClockFreq(),
+                    cause);
+
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+}
+#endif
+
 /* ==================== 对外接口 ==================== */
 
 /**
@@ -586,6 +630,13 @@ static void App_ImuTask(void)
  */
 void App_Init(void)
 {
+#if (APP_HAS_USART == 1)
+    /* T0：开机自检打印。放在最前面，让上位机/串口助手立刻看到启动信息。
+     * 只打一次（约 7ms），之后主循环不再有任何串口输出。 */
+    Bsp_Uart_Init(&huart2);
+    App_SelfTest();
+#endif
+
     USB_TRANSPORT->init();
     Proto_Reset();
     Arm_Init();

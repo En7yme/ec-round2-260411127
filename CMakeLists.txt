@@ -55,6 +55,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     bsp/arm.h
     bsp/bsp_time.c
     bsp/bsp_time.h
+    bsp/bsp_uart.c
+    bsp/bsp_uart.h
     bsp/bsp_usb.h
     bsp/bsp_usb_cdc.c
     bsp/bsp_usb_cdc.h

@@ -40,7 +40,7 @@
 | TIM3 | 1 ms 控制节拍 | 84 MHz / 84 / 1000 |
 | USB OTG_FS | Custom HID（VID 0x0483 / PID 0x0123） | PA11 / PA12 |
 | GPIO | 状态 LED / 用户按键 | PC13 / PA0 |
-| USART2 | 开机自检打印（T0，**待补**） | PA2 / PA3 |
+| USART2 | 开机自检打印（T0） | PA2 = TX / PA3 = RX，115200 8N1 |
 | I²C2 | MPU6050 姿态检测（T4） | PB10 = SCL / PB3 = SDA，400 kHz |
 
 > 完整的接线表（含舵机供电与共地点）在项目最终完成后补充。
@@ -156,7 +156,7 @@ git diff feature/usb-hid master -- components/ application/    # 预期无输出
 
 | 项目 | 状态 |
 |---|---|
-| T0 板级自检（LED / 按键 / 1 ms 时基 / 复位原因） | 部分（USART 打印**待补**） |
+| T0 板级自检（LED / 按键 / 1 ms 时基 / 复位原因 / USART 打印） | ✅ 已实现（USART 打印待上机验证） |
 | T1 单轴 PWM 驱动 | ✅ 四路 50 Hz，500~2500 µs 可调 |
 | T2 多轴联动与插补 | ✅ 200 Hz，阶跃/梯形/S 曲线可选 |
 | T3 标定与限位保护 | ✅ 软限位钳位、方向可配、上电输出零位 |
@@ -189,6 +189,24 @@ git diff feature/usb-hid master -- components/ application/    # 预期无输出
   `0x30` 每 10 Hz 上报原始三轴加速度、角速度、温度与俯仰，上位机「调试模式」页可直接查看；
   `0x33` 支持上位机一键零偏校准，运动或因 I²C 未就绪时回 `0x02` 拒绝，采样 5 秒后回 `0x01` 完成。
   陀螺上报前已扣除零偏，校准效果可在曲线上直接看到。
+
+### 2.10 开机自检打印（T0）
+
+- **接口**：USART2，PA2 = TX、PA3 = RX，**115200 / 8N1 / 无流控**；
+  接 USB-TTL（CH340/CP2102）或 ST-Link 虚拟串口，用串口助手查看。
+- **时机**：仅在 `App_Init()` 里打印一次（约 7 ms）。115200 下每字符约 87 µs，
+  一行 80 字符要 7 ms，放进 200 Hz 控制循环会吃掉 1.4 个控制周期，因此不做周期打印。
+- **格式**（一行）：
+
+  ```
+  [BOOT] project=Quad_axis_roboticArm sysclk=84000000Hz reset=POR
+  ```
+
+  字段含义：`project` 工程名；`sysclk` 由 `HAL_RCC_GetSysClockFreq()` 取得；
+  `reset` 为复位原因，取值 `POR`（上电）/`PIN`（复位引脚）/`BOR`（欠压）/
+  `SFT`（软件）/`IWDG`（独立看门狗）/`WWDG`（窗口看门狗）/`LPWR`（低功耗）。
+- **注意**：打印后立即 `__HAL_RCC_CLEAR_RESET_FLAGS()`，否则下次开机仍会报出上一次的复位原因。
+- **LED**：正常 1 Hz 翻转，故障态 5 Hz 翻转（一眼可辨）。
 
 ---
 
