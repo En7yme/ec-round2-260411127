@@ -34,6 +34,7 @@
 | 2026-11-30 17:00:08 | `ab618a7` | —（合并提交） | 将 `feature/usb-cdc` 合入 `master`，默认链路切为 CDC；同时建立 `feature/usb-hid` 对照分支 | 采用 | `git diff feature/usb-hid master -- components/ application/` 无输出（协议层与应用层零改动） |
 | 2026-11-30 17:20:47 | `0a67f61` | `components/protocol.c`、`application/app_task.c`、`bsp/arm.c` | 逐函数补充注释，便于复盘与答辩讲解 | 采用 | 全量编译 43/43、0 警告；`git diff --word-diff=porcelain` 确认无代码 token 变更 |
 | 2026-12-02 09:10:38 | `9f849b2` | `components/devices/mpu6050.c/.h`、`components/protocol.c/.h`、`application/app_task.c/.h`、`bsp/arm.c`、`Core/Src/i2c.c`、`README.md` | 接入 MPU6050 姿态检测（T4）；补充 0x30/0x33 调试扩展帧；修正肩/肘脉宽标定 | 采用 | 全量清洁编译 47/47、0 警告；上位机日志确认 0x30 帧字段与上位机 README 12.2 一致；肩固定 90°、肘 0/90/180° 三点实测输出 0.0/93.5/176.5（±3.5°）；拔插 SCL 验证 1 秒内进故障、插回自动恢复 |
+| 2026-12-02 09:17:14 | `ed1adfa` | `bsp/bsp_uart.c/.h`、`application/app_task.c`、`application/app_config.h`、`Core/Src/usart.c`、`README.md` | 开机自检通过 USART2 打印工程名/时钟/复位原因（T0） | 采用 | 全量清洁编译通过、0 警告；USART 打印尚无硬件上机验证（缺 USB-TTL），已在 README 标注 |
 
 ### 2.2 分工明细
 
@@ -48,6 +49,7 @@
 | `ab618a7` | 起草合并说明、执行 `--no-ff` 合并、建立 `feature/usb-hid` 对照分支并推送 | 指定用分支切换而不是运行时开关；确认 HID 对照分支的用途 |
 | `0a67f61` | 为 `protocol.c` / `app_task.c` / `arm.c` 逐函数撰写注释（状态机、调度模型、标定与插补） | 提出"每个函数都要有注释、需要看懂整个实现过程"的要求，并确定阅读顺序 |
 | `9f849b2` | 编写 MPU6050 驱动（双地址探测、14 字节连读、失败重试、零偏校准）、0x30/0x33 扩展帧、应用层集成；根据实测数据把俯仰角公式由 `atan2(ax, sqrt(ay²+az²))` 改为带符号的 `atan2(ax, -az)` 并加入解缠，解决"读数到不了 90°"的折返问题 | 接线并在 CubeMX 中配置 I2C2（PB10/PB3）；逐点实测标定（肘 0/30/…/180°、肩固定 90°）；指出舵机实际行程约 203° 导致角度尺度偏差；指出互补滤波未使用且轴向写错，决定删除 |
+| `ed1adfa` | 编写 `bsp_uart` 封装（不重定向 printf 的理由、缓冲区与超时取舍）与开机自检打印，覆盖七种复位原因并清理标志 | 在 CubeMX 中配置 USART2（PA2/PA3、115200 8N1）；确认打印应在 `while(1)` 之前、只打一次 |
 
 ### 2.3 补充说明
 
