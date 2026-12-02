@@ -33,6 +33,7 @@
 | 2026-11-30 17:00:07 | `aed1b3f` | `bsp/bsp_usb_cdc.c`、`bsp/bsp_usb_cdc.h`、`USB_DEVICE/App/usbd_cdc_if.c`、`CMakeLists.txt`、CubeMX 生成文件 | 切换到 CDC 虚拟串口链路（T5a） | 采用 | 全量清洁编译 43/43、0 警告；上机实测枚举为 STM32 Virtual ComPort，`0x24` 应答、心跳、四轴手动控制、50Hz 上报均正常，上位机协议错误计数归零 |
 | 2026-11-30 17:00:08 | `ab618a7` | —（合并提交） | 将 `feature/usb-cdc` 合入 `master`，默认链路切为 CDC；同时建立 `feature/usb-hid` 对照分支 | 采用 | `git diff feature/usb-hid master -- components/ application/` 无输出（协议层与应用层零改动） |
 | 2026-11-30 17:20:47 | `0a67f61` | `components/protocol.c`、`application/app_task.c`、`bsp/arm.c` | 逐函数补充注释，便于复盘与答辩讲解 | 采用 | 全量编译 43/43、0 警告；`git diff --word-diff=porcelain` 确认无代码 token 变更 |
+| 2026-12-02 09:10:38 | `9f849b2` | `components/devices/mpu6050.c/.h`、`components/protocol.c/.h`、`application/app_task.c/.h`、`bsp/arm.c`、`Core/Src/i2c.c`、`README.md` | 接入 MPU6050 姿态检测（T4）；补充 0x30/0x33 调试扩展帧；修正肩/肘脉宽标定 | 采用 | 全量清洁编译 47/47、0 警告；上位机日志确认 0x30 帧字段与上位机 README 12.2 一致；肩固定 90°、肘 0/90/180° 三点实测输出 0.0/93.5/176.5（±3.5°）；拔插 SCL 验证 1 秒内进故障、插回自动恢复 |
 
 ### 2.2 分工明细
 
@@ -46,6 +47,7 @@
 | `aed1b3f` | 改 CDC 传输层（查 `TxState` + 静态发送缓冲）、在 `CDC_Receive_FS` 挂接收钩子、切 `USB_LINK_CDC=1`、更新 README 双链路说明 | 在 CubeMX 里把 USB 类改为 CDC 并重新生成；上机验证 COM 口枚举、四轴控制与协议错误计数归零 |
 | `ab618a7` | 起草合并说明、执行 `--no-ff` 合并、建立 `feature/usb-hid` 对照分支并推送 | 指定用分支切换而不是运行时开关；确认 HID 对照分支的用途 |
 | `0a67f61` | 为 `protocol.c` / `app_task.c` / `arm.c` 逐函数撰写注释（状态机、调度模型、标定与插补） | 提出"每个函数都要有注释、需要看懂整个实现过程"的要求，并确定阅读顺序 |
+| `9f849b2` | 编写 MPU6050 驱动（双地址探测、14 字节连读、失败重试、零偏校准）、0x30/0x33 扩展帧、应用层集成；根据实测数据把俯仰角公式由 `atan2(ax, sqrt(ay²+az²))` 改为带符号的 `atan2(ax, -az)` 并加入解缠，解决"读数到不了 90°"的折返问题 | 接线并在 CubeMX 中配置 I2C2（PB10/PB3）；逐点实测标定（肘 0/30/…/180°、肩固定 90°）；指出舵机实际行程约 203° 导致角度尺度偏差；指出互补滤波未使用且轴向写错，决定删除 |
 
 ### 2.3 补充说明
 
