@@ -28,6 +28,8 @@
 #define PROTO_ESTOP_PAYLOAD_LEN       1U
 #define PROTO_HEARTBEAT_PAYLOAD_LEN   1U
 #define PROTO_VERSION_PAYLOAD_LEN     2U
+#define PROTO_SENSOR_PAYLOAD_LEN     16U   /* 4 组 int16：加速度、陀螺、温度、俯仰 */
+#define PROTO_CALIB_PAYLOAD_LEN       1U   /* 0x01 开始 / 0x00 进行中 / 0x01 完成 / 0x02 失败 */
 
 typedef enum {
     PROTO_MSG_STATUS    = 0x10,   /* 设备 -> 上位机，建议 20~50Hz */
@@ -35,7 +37,9 @@ typedef enum {
     PROTO_MSG_MODE      = 0x21,   /* 上位机 -> 设备，事件触发 */
     PROTO_MSG_ESTOP     = 0x22,   /* 上位机 -> 设备，事件触发 */
     PROTO_MSG_HEARTBEAT = 0x23,   /* 双向，1Hz */
-    PROTO_MSG_VERSION   = 0x24    /* 双向，连接时一次 */
+    PROTO_MSG_VERSION   = 0x24,   /* 双向，连接时一次 */
+    PROTO_MSG_SENSOR    = 0x30,   /* 设备 -> 上位机，调试页用（扩展帧） */
+    PROTO_MSG_CALIB     = 0x33    /* 双向，零偏校准（扩展帧） */
 } ProtoMsgId;
 
 typedef struct {
@@ -60,5 +64,21 @@ uint8_t Proto_BuildStatus(uint8_t *buf, const int16_t act[4], const int16_t tgt[
                           int16_t pitch_01deg, uint8_t status);
 uint8_t Proto_BuildVersion(uint8_t *buf);
 uint8_t Proto_BuildHeartbeat(uint8_t *buf, uint8_t seq);
+
+/**
+ * @brief 组 0x30 传感器原始数据帧（调试页用，扩展帧）
+ * @param buf    输出缓冲区
+ * @param values 8 个 int16，顺序：ax ay az（mg）、gx gy gz（0.1°/s）、temp（0.1°C）、pitch（0.1°）
+ * @return 整帧长度（20）
+ */
+uint8_t Proto_BuildSensor(uint8_t *buf, const int16_t values[8]);
+
+/**
+ * @brief 组 0x33 零偏校准应答帧（扩展帧）
+ * @param buf    输出缓冲区
+ * @param status 0x00 进行中 / 0x01 完成 / 0x02 失败（本帧只有 1 字节载荷）
+ * @return 整帧长度（5）
+ */
+uint8_t Proto_BuildCalib(uint8_t *buf, uint8_t status);
 
 #endif /* PROTOCOL_H */

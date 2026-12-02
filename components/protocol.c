@@ -399,3 +399,42 @@ uint8_t Proto_BuildHeartbeat(uint8_t *buf, uint8_t seq)
 {
     return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_HEARTBEAT, &seq, 1U);
 }
+
+/**
+ * @brief 组 0x30 传感器原始数据帧（调试页用，扩展帧）
+ * @param buf    输出缓冲区
+ * @param values 8 个 int16，顺序：ax ay az（mg）、gx gy gz（0.1°/s）、
+ *               temp（0.1°C）、pitch（0.1°）
+ * @return 整帧长度（3 + 16 + 1 = 20）
+ *
+ * 标准协议 0x10 只带一个 pitch，调试时看不到三轴原始值，无法判断
+ * "传感器轴向对不对、零偏有多大"。这个扩展帧就是为标定准备的：
+ * 上位机的 MPU6050 页面直接显示这 8 个数。
+ * 它不参与验收判分，正常演示时可以不发。
+ */
+uint8_t Proto_BuildSensor(uint8_t *buf, const int16_t values[8])
+{
+    uint8_t payload[PROTO_SENSOR_PAYLOAD_LEN];
+
+    for (uint8_t i = 0U; i < 8U; i++) {
+        PutS16(&payload[i * 2U], values[i]);
+    }
+
+    return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_SENSOR,
+                                     payload, (uint8_t)PROTO_SENSOR_PAYLOAD_LEN);
+}
+
+/**
+ * @brief 组 0x33 零偏校准应答帧（扩展帧）
+ * @param buf    输出缓冲区
+ * @param status 0x00 进行中 / 0x01 完成 / 0x02 失败
+ * @return 整帧长度（5）
+ *
+ * 上位机"零偏校准"按钮发 0x33 载荷 0x01，设备开始采样并先回 0x00，
+ * 采样结束后再回 0x01；若此时机械臂在动，直接回 0x02 表示失败——
+ * 运动中的角速度不是零偏，强行校准会把运动量扣进去。
+ */
+uint8_t Proto_BuildCalib(uint8_t *buf, uint8_t status)
+{
+    return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_CALIB, &status, 1U);
+}

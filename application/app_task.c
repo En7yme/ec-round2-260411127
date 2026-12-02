@@ -52,6 +52,11 @@
 #include "main.h"
 #include "protocol.h"
 
+#if (APP_HAS_IMU == 1)
+#include "i2c.h"
+#include "mpu6050.h"
+#endif
+
 /* ==========================================================================
  * 上位机角度约定 vs 本工程内部约定
  * ==========================================================================
@@ -157,6 +162,10 @@ static bool     s_have_beat;         /* 收到过 0x23 才开始判心跳超时 
 static bool     s_timed_out;         /* 当前是否处于超时保持状态 */
 static bool     s_imu_fault;         /* I2C 传感器是否失效（T4 用） */
 static int16_t  s_pitch_01deg;       /* 末端俯仰角，没传感器时恒为 0 */
+
+#if (APP_HAS_IMU == 1)
+static bool     s_calib_pending;     /* 已收到 0x33，等校准结束后回 0x01 */
+#endif
 
 /* 按键消抖 */
 static uint8_t  s_key_raw_prev = 1U; /* 上一圈的原始电平 */
@@ -305,6 +314,23 @@ static void App_HandleFrame(const ProtoFrame *frame)
     case (uint8_t)PROTO_MSG_VERSION:
         (void)USB_TRANSPORT->send(resp, Proto_BuildVersion(resp));
         break;
+
+#if (APP_HAS_IMU == 1)
+    case (uint8_t)PROTO_MSG_CALIB:
+        /* 0x33 零偏校准（扩展帧）：上位机"零偏校准"按钮发载荷 0x01 启动 */
+        if ((frame->len != PROTO_CALIB_PAYLOAD_LEN) || (frame->payload[0] != 0x01U)) {
+            break;
+        }
+        /* 运动中的角速度不是零偏，强行校准会把运动量扣进去 -> 回 0x02 失败 */
+        if (Arm_IsMoving() || !Mpu6050_IsReady()) {
+            (void)USB_TRANSPORT->send(resp, Proto_BuildCalib(resp, 0x02U));
+            break;
+        }
+        Mpu6050_StartCalibration();
+        s_calib_pending = true;
+        (void)USB_TRANSPORT->send(resp, Proto_BuildCalib(resp, 0x00U)); /* 进行中 */
+        break;
+#endif
 
     default:
         break;                          /* 未知类型直接忽略，不回包 */
@@ -466,6 +492,83 @@ static void App_UpdateLed(uint32_t now)
     }
 }
 
+#if (APP_HAS_IMU == 1)
+/**
+ * @brief 组并发送 0x30 传感器原始数据帧（调试页用）
+ *
+ * 0x10 状态帧里只有一个 pitch，标定时看不到三轴原始值，
+ * 无法判断"轴向对不对、零偏多大"。这个扩展帧把 8 个数一次报上去：
+ *   ax ay az（mg） / gx gy gz（0.1°/s） / 温度（0.1°C） / pitch（0.1°）
+ *
+ * 单位换算是简单的整数运算：
+ *   加速度 16384 LSB/g  -> *1000/16384 得到 mg
+ *   陀螺    131 LSB/(°/s) -> *10/131  得到 0.1°/s
+ *   温度    raw/340+36.53 -> *10/340+365 得到 0.1°C
+ */
+static void App_ReportSensor(void)
+{
+    Mpu6050Raw raw;
+    int16_t v[8];
+    uint8_t buf[PROTO_FRAME_MAX_LEN];
+
+    if (!Mpu6050_GetLastRaw(&raw)) {
+        return;
+    }
+
+    v[0] = (int16_t)(((int32_t)raw.ax * 1000) / 16384);
+    v[1] = (int16_t)(((int32_t)raw.ay * 1000) / 16384);
+    v[2] = (int16_t)(((int32_t)raw.az * 1000) / 16384);
+
+    /* 角速度减掉静止零偏后再上报：这样上位机的读数曲线就代表"真实转动"，
+     * 零偏校准的效果能直接看出来（未校准时 bias 为 0，不影响功能）。 */
+    {
+        float bias[3];
+        Mpu6050_GetGyroBias(bias);
+        v[3] = (int16_t)(((float)raw.gx - bias[0]) * 10.0f / MPU6050_GYRO_LSB_PER_DPS);
+        v[4] = (int16_t)(((float)raw.gy - bias[1]) * 10.0f / MPU6050_GYRO_LSB_PER_DPS);
+        v[5] = (int16_t)(((float)raw.gz - bias[2]) * 10.0f / MPU6050_GYRO_LSB_PER_DPS);
+    }
+
+    v[6] = (int16_t)((((int32_t)raw.temp * 10) / 340) + 365);
+    v[7] = Mpu6050_GetPitch01deg();
+
+    (void)USB_TRANSPORT->send(buf, Proto_BuildSensor(buf, v));
+}
+
+/**
+ * @brief 50Hz 传感器任务：读一次 MPU6050，把健康状态与俯仰角交给故障保护
+ *
+ * 为什么放 50Hz 而不是 200Hz：
+ *   一次 14 字节 I2C 读约 315µs，插在 200Hz 插补中间会造成不必要的节拍抖动；
+ *   而 pitch 每 50Hz 才上报一次，读得再快也没有意义。
+ *
+ * 读失败不会立刻故障——App_UpdatePitch() 内部从第一次失败开始计时，
+ * 连续 1 秒读不到才置 bit4 并进入故障态（任务书 T4 的"1 秒内进入安全态"）。
+ *
+ * 每 5 个周期（10Hz）额外发一帧 0x30 原始数据，供上位机调试页显示。
+ */
+static void App_ImuTask(void)
+{
+    static uint8_t sensor_div;
+    uint8_t buf[PROTO_FRAME_MAX_LEN];
+
+    App_UpdatePitch(Mpu6050_Update(), Mpu6050_GetPitch01deg());
+
+    /* 校准结束：把先前回的 0x00（进行中）补发成 0x01（完成），
+     * 上位机据此提示"校准完成"。 */
+    if (s_calib_pending && !Mpu6050_IsCalibrating()) {
+        s_calib_pending = false;
+        (void)USB_TRANSPORT->send(buf, Proto_BuildCalib(buf, 0x01U));
+    }
+
+    sensor_div++;
+    if (sensor_div >= 5U) {
+        sensor_div = 0U;
+        App_ReportSensor();
+    }
+}
+#endif
+
 /* ==================== 对外接口 ==================== */
 
 /**
@@ -486,6 +589,13 @@ void App_Init(void)
     USB_TRANSPORT->init();
     Proto_Reset();
     Arm_Init();
+
+#if (APP_HAS_IMU == 1)
+    /* 传感器初始化 + 启动零偏校准。
+     * 接下来 3 秒（150 个样本）机械臂要保持静止，否则会把运动当成零偏扣掉。 */
+    Mpu6050_Init(&hi2c2);
+    Mpu6050_StartCalibration();
+#endif
 
     s_state        = SYS_STATE_RETURN;   /* 上电自动回零（任务书 T3） */
     s_last_ctrl_ms = Sys_Time_Ms();
@@ -539,9 +649,14 @@ void App_Loop(void)
         }
     }
 
-    /* 4. 50Hz：状态上报 */
+    /* 4. 50Hz：读传感器 + 状态上报 */
     if ((now - s_last_report_ms) >= APP_REPORT_PERIOD_MS) {
         s_last_report_ms = now;
+
+#if (APP_HAS_IMU == 1)
+        App_ImuTask();
+#endif
+
         App_ReportStatus();
     }
 
@@ -551,7 +666,7 @@ void App_Loop(void)
 }
 
 /**
- * @brief 给 T4（MPU6050）预留的接口：读到俯仰角就塞进来，读失败就报 false
+ * @brief 把传感器的俯仰角与健康状态交给应用层（T4）
  * @param healthy     本次读取是否成功
  * @param pitch_01deg 读到的俯仰角（0.1°）
  *
@@ -560,8 +675,8 @@ void App_Loop(void)
  *  失败：从第一次失败开始计时，连续失败超过 APP_IMU_TIMEOUT_MS（1 秒）
  *        就置 bit4 并进入故障态（任务书 T4 要求 1 秒内停输出）。
  *
- * 现在还没有 I2C，所以没人调用它，pitch 一直是 0（任务书允许无传感器时填 0）。
- * 接 MPU6050 时，要在 200Hz 任务里每拍调用一次，否则这段保护是死代码。
+ * 由 App_ImuTask() 在 50Hz 任务里调用。读失败不会立刻故障，
+ * 要连续 1 秒读不到才触发，避免偶发一次 NAK 就让机械臂停机。
  */
 void App_UpdatePitch(bool healthy, int16_t pitch_01deg)
 {
@@ -577,7 +692,7 @@ void App_UpdatePitch(bool healthy, int16_t pitch_01deg)
         return;
     }
 
-    if ((Sys_Time_Ms() - fail_since_ms) >= APP_IMU_TIMEOUT_MS) {
+    if ((!s_imu_fault) && ((Sys_Time_Ms() - fail_since_ms) >= APP_IMU_TIMEOUT_MS)) {
         s_imu_fault = true;
         App_EnterFault();   /* 1 秒内停止输出 + bit4/bit2（任务书 T4） */
     }

@@ -25,6 +25,6 @@
 
 /* ---- 外设开关 ---- */
 #define APP_HAS_USART             0      /* USART2 开机自检打印（T0），CubeMX 配好后改 1 */
-#define APP_HAS_IMU               0      /* MPU6050 姿态检测（T4），CubeMX 配好后改 1 */
+#define APP_HAS_IMU               1      /* MPU6050 姿态检测（T4），CubeMX 已配 I2C2 */
 
 #endif /* APP_CONFIG_H */

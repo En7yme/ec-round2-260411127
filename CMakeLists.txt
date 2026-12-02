@@ -67,6 +67,10 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     components/ringbuf.c
     components/ringbuf.h
 
+    # components/devices/ 器件驱动
+    components/devices/mpu6050.c
+    components/devices/mpu6050.h
+
 )
 
 # Add include paths
@@ -75,6 +79,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     application
     bsp
     components
+    components/devices
 )
 
 # Add project symbols (macros)

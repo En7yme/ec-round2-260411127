@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "i2c.h"
 #include "tim.h"
 #include "usb_device.h"
 #include "gpio.h"
@@ -92,6 +93,7 @@ int main(void)
   MX_TIM3_Init();
   MX_TIM4_Init();
   MX_USB_DEVICE_Init();
+  MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
 
   /* 1ms 控制节拍：整个工程只有这一个时间基准（任务书 T0） */
