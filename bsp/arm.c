@@ -143,6 +143,12 @@ static const ArmJointCfg k_joint_cfg[ARM_JOINT_COUNT] = {
 #define BASE_MAX_SPEED_DPS         180.0f
 #define BASE_ANGLE_LIMIT_01DEG     3600
 
+/* 0x31 调试脉宽通道的可调范围（任务书 T1：覆盖 500~2500 µs）。
+ * 注意与角度通道的软限位（561~2333）是两套范围：前者用于找机械限位，
+ * 后者用于正常角度控制，不要混用。 */
+#define ARM_DEBUG_PULSE_MIN_US     500U
+#define ARM_DEBUG_PULSE_MAX_US     2500U
+
 /* ==========================================================================
  * 七、梯形曲线的加速段占比
  * ==========================================================================
@@ -698,6 +704,44 @@ void Arm_GetTgtPos(int16_t q01deg[ARM_JOINT_COUNT])
     for (int i = 0; i < (int)ARM_JOINT_COUNT; i++) {
         q01deg[i] = s_joint[i].tgt_01deg;
     }
+}
+
+/**
+ * @brief 调试用：直接把某一路舵机推到指定脉宽（配合 0x31 扩展帧）
+ * @param joint    关节编号：0 底座 / 1 肩 / 2 肘 / 3 夹爪
+ * @param pulse_us 目标脉宽，µs
+ *
+ * 与 0x20 角度通道的区别：0x20 走"角度 → 脉宽"的标定映射，肩/肘被软限位
+ * 限制在 561~2333 µs；本函数绕过标定直接写 CCR，范围按任务书 T1 的
+ * 500~2500 µs 钳位，用于上位机调试页"单路舵机 / 连续渐扫"找机械限位。
+ *
+ * 写入后把该关节的插补起点与终点都置成这个值，避免下一拍插补把它拉回去。
+ */
+void Arm_SetPulseDebug(uint8_t joint, uint16_t pulse_us)
+{
+    uint16_t p = pulse_us;
+
+    if (joint >= (uint8_t)ARM_JOINT_COUNT) {
+        return;
+    }
+    if (p < ARM_DEBUG_PULSE_MIN_US) {
+        p = ARM_DEBUG_PULSE_MIN_US;
+    }
+    if (p > ARM_DEBUG_PULSE_MAX_US) {
+        p = ARM_DEBUG_PULSE_MAX_US;
+    }
+
+    s_joint[joint].pulse_us        = (float)p;
+    s_joint[joint].start_pulse_us  = (float)p;
+    s_joint[joint].target_pulse_us = (float)p;
+
+    if (joint == (uint8_t)ARM_JOINT_BASE) {
+        __HAL_TIM_SET_COMPARE(&htim4, BASE_TIM_CHANNEL, (uint32_t)p);
+        return;
+    }
+
+    s_joint[joint].act_01deg = Joint_PulseToAngle(&k_joint_cfg[joint], (float)p);
+    __HAL_TIM_SET_COMPARE(&htim4, k_joint_cfg[joint].tim_channel, (uint32_t)p);
 }
 
 /**

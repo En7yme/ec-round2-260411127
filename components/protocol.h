@@ -30,6 +30,7 @@
 #define PROTO_VERSION_PAYLOAD_LEN     2U
 #define PROTO_SENSOR_PAYLOAD_LEN     16U   /* 4 组 int16：加速度、陀螺、温度、俯仰 */
 #define PROTO_CALIB_PAYLOAD_LEN       1U   /* 0x01 开始 / 0x00 进行中 / 0x01 完成 / 0x02 失败 */
+#define PROTO_PULSE_PAYLOAD_LEN       4U   /* servo u8 + pulse u16 + flags u8 */
 
 typedef enum {
     PROTO_MSG_STATUS    = 0x10,   /* 设备 -> 上位机，建议 20~50Hz */
@@ -39,6 +40,7 @@ typedef enum {
     PROTO_MSG_HEARTBEAT = 0x23,   /* 双向，1Hz */
     PROTO_MSG_VERSION   = 0x24,   /* 双向，连接时一次 */
     PROTO_MSG_SENSOR    = 0x30,   /* 设备 -> 上位机，调试页用（扩展帧） */
+    PROTO_MSG_PULSE     = 0x31,   /* 上位机 -> 设备，直接给某路脉宽（扩展帧） */
     PROTO_MSG_CALIB     = 0x33    /* 双向，零偏校准（扩展帧） */
 } ProtoMsgId;
 
@@ -80,5 +82,22 @@ uint8_t Proto_BuildSensor(uint8_t *buf, const int16_t values[8]);
  * @return 整帧长度（5）
  */
 uint8_t Proto_BuildCalib(uint8_t *buf, uint8_t status);
+
+/**
+ * @brief 0x31 调试脉宽命令（扩展帧）
+ *
+ * 载荷 4 字节：servo u8（0 底座 / 1 肩 / 2 肘 / 3 夹爪）、
+ *              pulse u16（500~2500 µs，小端）、flags u8（bit0 输出使能）。
+ * 这条通道绕过"角度 → 脉宽"的标定，直接把指定脉宽写到对应 PWM 通道，
+ * 用于上位机调试页单路推动舵机找机械限位。
+ */
+typedef struct {
+    uint8_t  servo;
+    uint16_t pulse_us;
+    uint8_t  flags;
+} ProtoPulseCmd;
+
+bool Proto_DecodePulse(const ProtoFrame *frame, ProtoPulseCmd *out);
+uint8_t Proto_BuildPulse(uint8_t *buf, const ProtoPulseCmd *cmd);
 
 #endif /* PROTOCOL_H */

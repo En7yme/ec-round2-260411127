@@ -68,4 +68,14 @@ void Arm_GetTgtPos(int16_t q01deg[ARM_JOINT_COUNT]);
 /* 是否正在运动（用于状态帧 bit3） */
 bool Arm_IsMoving(void);
 
+/**
+ * @brief 调试用：把某一路舵机直接推到指定脉宽（配合 0x31 扩展帧）
+ * @param joint    关节编号：0 底座 / 1 肩 / 2 肘 / 3 夹爪
+ * @param pulse_us 目标脉宽，µs（按任务书 T1 的 500~2500 钳位）
+ *
+ * 绕过"角度 → 脉宽"的标定映射，直接写 CCR，用于上位机调试页找机械限位，
+ * 也是 T1"脉宽可调范围覆盖 500~2500µs"的验证通道。
+ */
+void Arm_SetPulseDebug(uint8_t joint, uint16_t pulse_us);
+
 #endif /* ARM_H */

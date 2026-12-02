@@ -438,3 +438,45 @@ uint8_t Proto_BuildCalib(uint8_t *buf, uint8_t status)
 {
     return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_CALIB, &status, 1U);
 }
+
+/**
+ * @brief 解析 0x31 调试脉宽命令（扩展帧）
+ * @param frame 收到的帧
+ * @param out   解析结果
+ * @return false = 类型或长度不对
+ */
+bool Proto_DecodePulse(const ProtoFrame *frame, ProtoPulseCmd *out)
+{
+    if ((frame->type != (uint8_t)PROTO_MSG_PULSE) ||
+        (frame->len != PROTO_PULSE_PAYLOAD_LEN) ||
+        (out == NULL)) {
+        return false;
+    }
+
+    out->servo    = frame->payload[0];
+    out->pulse_us = (uint16_t)((uint16_t)frame->payload[1] |
+                               ((uint16_t)frame->payload[2] << 8));
+    out->flags    = frame->payload[3];
+
+    return true;
+}
+
+/**
+ * @brief 组 0x31 应答（原样回显，上位机据此确认已执行）
+ * @return 整帧长度（8）
+ */
+uint8_t Proto_BuildPulse(uint8_t *buf, const ProtoPulseCmd *cmd)
+{
+    uint8_t payload[PROTO_PULSE_PAYLOAD_LEN];
+
+    if (cmd == NULL) {
+        return 0U;
+    }
+
+    payload[0] = cmd->servo;
+    PutS16(&payload[1], (int16_t)cmd->pulse_us);
+    payload[3] = cmd->flags;
+
+    return (uint8_t)Proto_BuildFrame(buf, (uint8_t)PROTO_MSG_PULSE,
+                                     payload, (uint8_t)PROTO_PULSE_PAYLOAD_LEN);
+}

@@ -158,6 +158,7 @@ static uint32_t s_last_ctrl_ms;      /* 上次执行 200Hz 任务的时刻 */
 static uint32_t s_last_report_ms;    /* 上次上报状态帧的时刻 */
 static uint32_t s_last_blink_ms;     /* 上次翻转 LED 的时刻 */
 static bool     s_led_on;            /* LED 当前亮灭 */
+static bool     s_led_enabled;       /* 按键翻转的 LED 使能（T0） */
 
 /* 超时判断相关 */
 static uint32_t s_last_target_ms;    /* 上次收到 0x20 的时刻 */
@@ -320,6 +321,22 @@ static void App_HandleFrame(const ProtoFrame *frame)
         (void)USB_TRANSPORT->send(resp, Proto_BuildVersion(resp));
         break;
 
+    case (uint8_t)PROTO_MSG_PULSE: {
+        /* 0x31 调试脉宽（扩展帧）：绕过角度映射，直接把指定脉宽写到 PWM 通道。
+         * 故障态下禁止，避免急停之后还能被调试帧推动。 */
+        ProtoPulseCmd cmd;
+
+        if (!Proto_DecodePulse(frame, &cmd)) {
+            break;
+        }
+        if (s_state == SYS_STATE_FAULT) {
+            break;
+        }
+        Arm_SetPulseDebug(cmd.servo, cmd.pulse_us);
+        (void)USB_TRANSPORT->send(resp, Proto_BuildPulse(resp, &cmd));  /* 原样回显确认 */
+        break;
+    }
+
 #if (APP_HAS_IMU == 1)
     case (uint8_t)PROTO_MSG_CALIB:
         /* 0x33 零偏校准（扩展帧）：上位机"零偏校准"按钮发载荷 0x01 启动 */
@@ -431,21 +448,20 @@ static void App_ReportStatus(void)
 }
 
 /**
- * @brief 按键按下（下降沿）时的动作：手动 <-> 自动 切换
+ * @brief 按键按下（下降沿）时的动作：翻转 LED 状态（任务书 T0）
  *
- * 两个例外不响应：
- *  故障态——只能由 0x21=3 复位，按键不能越权；
- *  回零途中——避免把回零流程打断成半路。
+ * 为什么不再用按键切模式：手动/自动是上位机 0x21 指令的职责，本地按键
+ * 和上位机指令两个来源同时改状态机会互相打架（上位机界面显示的和实际不一致）。
+ * 任务书 T0 要求的是"按键能翻转 LED 状态"，所以按键只做 LED。
  */
 static void App_OnKeyPressed(void)
 {
-    if (s_state == SYS_STATE_FAULT) {
-        return;             /* 故障态只能由 0x21=3 复位，按键不行 */
+    s_led_enabled = !s_led_enabled;
+
+    if (!s_led_enabled) {
+        s_led_on = false;
+        HAL_GPIO_WritePin(CHECK_GPIO_Port, CHECK_Pin, GPIO_PIN_RESET);
     }
-    if (s_state == SYS_STATE_RETURN) {
-        return;             /* 回零途中不打断 */
-    }
-    s_state = (s_state == SYS_STATE_MANUAL) ? SYS_STATE_AUTO : SYS_STATE_MANUAL;
 }
 
 /**
@@ -488,6 +504,10 @@ static void App_UpdateLed(uint32_t now)
 {
     const uint32_t period = (s_state == SYS_STATE_FAULT) ? APP_LED_FAULT_BLINK_MS
                                                          : APP_LED_BLINK_MS;
+
+    if (!s_led_enabled) {
+        return;                 /* 按键把 LED 关掉了（T0），保持熄灭 */
+    }
 
     if ((now - s_last_blink_ms) >= period) {
         s_last_blink_ms = now;
@@ -652,6 +672,7 @@ void App_Init(void)
     s_last_ctrl_ms = Sys_Time_Ms();
     s_last_report_ms = s_last_ctrl_ms;
     s_last_blink_ms  = s_last_ctrl_ms;
+    s_led_enabled    = true;             /* 上电默认 1 Hz 闪烁（T0） */
     s_last_target_ms = s_last_ctrl_ms;
     s_last_beat_ms   = s_last_ctrl_ms;
 
