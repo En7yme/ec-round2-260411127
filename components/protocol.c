@@ -62,9 +62,8 @@
  * 队列把两者解耦：一次最多缓存 8 帧，满了就丢最旧的一帧。
  * 8 帧的容量足够吸收"上位机 20Hz 连发 + 主循环偶尔被 USB 中断拖住"的抖动。
  */
-#define PROTO_QUEUE_LEN   8U
-
-/* 解析状态机的五个状态，对应帧结构的五个部分 */
+/* 解析状态机的五个状态，对应帧结构的五个部分。
+ * 具体数值存进 ProtoCtx.state（头文件里用 uint8_t 存，不暴露枚举）。 */
 typedef enum {
     RX_WAIT_SOF = 0,    /* 等帧头 0xA5 */
     RX_WAIT_TYPE,       /* 等帧类型 */
@@ -73,19 +72,8 @@ typedef enum {
     RX_WAIT_CRC         /* 收 CRC 并与自己算的比对 */
 } RxState;
 
-/* ---- 解析器的运行状态 ---- */
-static RxState s_state;                              /* 当前处于哪个状态 */
-static uint8_t s_type;                               /* 本帧的类型 */
-static uint8_t s_len;                                /* 本帧的载荷长度 */
-static uint8_t s_idx;                                /* 载荷已收几个字节 */
-static uint8_t s_payload[PROTO_MAX_PAYLOAD];         /* 载荷暂存 */
-static uint8_t s_crc_buf[PROTO_HEADER_LEN + PROTO_MAX_PAYLOAD]; /* 帧头起到载荷止，供 CRC 用 */
-
-/* ---- 帧队列（环形） ---- */
-static ProtoFrame s_queue[PROTO_QUEUE_LEN];
-static uint8_t s_q_head;    /* 写指针：Queue_Push 用 */
-static uint8_t s_q_tail;    /* 读指针：Proto_PopFrame 用 */
-static uint8_t s_q_count;   /* 当前队列里有几帧 */
+/* 注意：本文件**没有**文件级状态了。
+ * 所有解析与队列状态都在调用方传入的 ProtoCtx 里，见 protocol.h。 */
 
 /**
  * @brief 把 int16 按小端写进缓冲区
@@ -122,16 +110,16 @@ static int16_t GetS16(const uint8_t *p)
  * 原因：新帧更可能是急停、模式切换这类必须立即生效的指令，
  * 丢新帧等于把最紧急的命令吞掉。
  */
-static void Queue_Push(const ProtoFrame *frame)
+static void Queue_Push(ProtoCtx *ctx, const ProtoFrame *frame)
 {
-    if (s_q_count >= PROTO_QUEUE_LEN) {
+    if (ctx->q_count >= PROTO_QUEUE_LEN) {
         /* 队列满：丢最旧的一帧，保证新指令（尤其是急停）一定能进来 */
-        s_q_tail = (uint8_t)((s_q_tail + 1U) % PROTO_QUEUE_LEN);
-        s_q_count--;
+        ctx->q_tail = (uint8_t)((ctx->q_tail + 1U) % PROTO_QUEUE_LEN);
+        ctx->q_count--;
     }
-    s_queue[s_q_head] = *frame;
-    s_q_head = (uint8_t)((s_q_head + 1U) % PROTO_QUEUE_LEN);
-    s_q_count++;
+    ctx->queue[ctx->q_head] = *frame;
+    ctx->q_head = (uint8_t)((ctx->q_head + 1U) % PROTO_QUEUE_LEN);
+    ctx->q_count++;
 }
 
 /**
@@ -160,20 +148,24 @@ uint8_t Proto_Crc8(const uint8_t *data, uint16_t len)
 }
 
 /**
- * @brief 复位解析状态机与接收队列
+ * @brief 初始化一个解析器实例
+ * @param ctx 实例指针（调用方分配，通常是文件级 static 变量）
  *
- * 上电初始化时调用一次。注意它只清"协议层自己的状态"，
- * 不动传输层的环形缓冲——那些属于 bsp 层的事。
+ * 每条链路（USB / USART2）在启动时各调一次。
+ * 注意它只清"协议层自己的状态"，不动传输层的环形缓冲——那是 bsp 层的事。
  */
-void Proto_Reset(void)
+void Proto_Init(ProtoCtx *ctx)
 {
-    s_state = RX_WAIT_SOF;
-    s_type  = 0U;
-    s_len   = 0U;
-    s_idx   = 0U;
-    s_q_head = 0U;
-    s_q_tail = 0U;
-    s_q_count = 0U;
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->state   = (uint8_t)RX_WAIT_SOF;
+    ctx->type    = 0U;
+    ctx->len     = 0U;
+    ctx->idx     = 0U;
+    ctx->q_head  = 0U;
+    ctx->q_tail  = 0U;
+    ctx->q_count = 0U;
 }
 
 /**
@@ -195,67 +187,71 @@ void Proto_Reset(void)
  * 设备端收到的报文从"类型字节"开始。这里遇到合法的类型字节时就补一个虚拟帧头，
  * 靠 CRC 兜底——假帧过不了校验，对正常发送 0xA5 的链路也没有影响。
  */
-void Proto_FeedByte(uint8_t byte)
+void Proto_FeedByte(ProtoCtx *ctx, uint8_t byte)
 {
-    switch (s_state) {
+    if (ctx == NULL) {
+        return;
+    }
+
+    switch ((RxState)ctx->state) {
     case RX_WAIT_SOF:
         if (byte == PROTO_SOF) {
-            s_crc_buf[0] = byte;
-            s_state = RX_WAIT_TYPE;
+            ctx->crc_buf[0] = byte;
+            ctx->state = (uint8_t)RX_WAIT_TYPE;
         } else if ((byte & 0xF0U) == 0x20U) {
             /* 兼容一种上位机的写法：把帧头 0xA5 当成 HID 报告 ID 用掉了，
              * 设备端收到的报文从"类型"字节开始（实测 ArmHost V1.1 就是这样）。
              * 这里补一个虚拟帧头，CRC 会兜底——假帧过不了校验，不会误判。
              * 对正常发送 A5 的上位机没有任何影响。 */
-            s_crc_buf[0] = PROTO_SOF;
-            s_type       = byte;
-            s_crc_buf[1] = byte;
-            s_state      = RX_WAIT_LEN;
+            ctx->crc_buf[0] = PROTO_SOF;
+            ctx->type       = byte;
+            ctx->crc_buf[1] = byte;
+            ctx->state      = (uint8_t)RX_WAIT_LEN;
         }
         break;
 
     case RX_WAIT_TYPE:
-        s_type = byte;
-        s_crc_buf[1] = byte;
-        s_state = RX_WAIT_LEN;
+        ctx->type = byte;
+        ctx->crc_buf[1] = byte;
+        ctx->state = (uint8_t)RX_WAIT_LEN;
         break;
 
     case RX_WAIT_LEN:
-        s_len = byte;
-        s_crc_buf[2] = byte;
-        s_idx = 0U;
-        if (s_len > PROTO_MAX_PAYLOAD) {
-            s_state = RX_WAIT_SOF;          /* 长度非法，重新找帧头 */
-        } else if (s_len == 0U) {
-            s_state = RX_WAIT_CRC;          /* 没有载荷，直接等 CRC */
+        ctx->len = byte;
+        ctx->crc_buf[2] = byte;
+        ctx->idx = 0U;
+        if (ctx->len > PROTO_MAX_PAYLOAD) {
+            ctx->state = (uint8_t)RX_WAIT_SOF;   /* 长度非法，重新找帧头 */
+        } else if (ctx->len == 0U) {
+            ctx->state = (uint8_t)RX_WAIT_CRC;   /* 没有载荷，直接等 CRC */
         } else {
-            s_state = RX_WAIT_PAYLOAD;
+            ctx->state = (uint8_t)RX_WAIT_PAYLOAD;
         }
         break;
 
     case RX_WAIT_PAYLOAD:
-        s_payload[s_idx] = byte;
-        s_crc_buf[PROTO_HEADER_LEN + s_idx] = byte;
-        s_idx++;
-        if (s_idx >= s_len) {
-            s_state = RX_WAIT_CRC;
+        ctx->payload[ctx->idx] = byte;
+        ctx->crc_buf[PROTO_HEADER_LEN + ctx->idx] = byte;
+        ctx->idx++;
+        if (ctx->idx >= ctx->len) {
+            ctx->state = (uint8_t)RX_WAIT_CRC;
         }
         break;
 
     case RX_WAIT_CRC:
-        if (byte == Proto_Crc8(s_crc_buf, (uint16_t)(PROTO_HEADER_LEN + s_len))) {
+        if (byte == Proto_Crc8(ctx->crc_buf, (uint16_t)(PROTO_HEADER_LEN + ctx->len))) {
             ProtoFrame frame;
-            frame.type = s_type;
-            frame.len  = s_len;
-            (void)memcpy(frame.payload, s_payload, s_len);
-            Queue_Push(&frame);
+            frame.type = ctx->type;
+            frame.len  = ctx->len;
+            (void)memcpy(frame.payload, ctx->payload, ctx->len);
+            Queue_Push(ctx, &frame);
         }
         /* 无论校验成功还是失败，都要回到找帧头，准备下一帧 */
-        s_state = RX_WAIT_SOF;
+        ctx->state = (uint8_t)RX_WAIT_SOF;
         break;
 
     default:
-        s_state = RX_WAIT_SOF;
+        ctx->state = (uint8_t)RX_WAIT_SOF;
         break;
     }
 }
@@ -268,14 +264,14 @@ void Proto_FeedByte(uint8_t byte)
  * 非阻塞设计：应用层放在 while 循环里，一次把队列排空，
  * 循环体里没有等待，所以不会拖慢 200Hz 的插补节拍。
  */
-bool Proto_PopFrame(ProtoFrame *frame)
+bool Proto_PopFrame(ProtoCtx *ctx, ProtoFrame *frame)
 {
-    if (s_q_count == 0U) {
+    if ((ctx == NULL) || (frame == NULL) || (ctx->q_count == 0U)) {
         return false;
     }
-    *frame = s_queue[s_q_tail];
-    s_q_tail = (uint8_t)((s_q_tail + 1U) % PROTO_QUEUE_LEN);
-    s_q_count--;
+    *frame = ctx->queue[ctx->q_tail];
+    ctx->q_tail = (uint8_t)((ctx->q_tail + 1U) % PROTO_QUEUE_LEN);
+    ctx->q_count--;
     return true;
 }
 

@@ -30,4 +30,16 @@ void Bsp_Uart_Write(const char *text);
 /* 阻塞发送格式化字符串，长度上限 159 字节 */
 void Bsp_Uart_Printf(const char *fmt, ...);
 
+/**
+ * @brief 启动中断接收（A2：接控制盒）
+ *
+ * 逐字节中断接收 → 环形缓冲，主循环用 Bsp_Uart_RxPop() 取。
+ * 与发送共用一个句柄：TX 用于开机自检打印，RX 用于接收控制盒的协议帧，
+ * 两个方向互不影响。
+ */
+void Bsp_Uart_StartRx(void);
+
+/* 从接收环形缓冲取一个字节；没有数据返回 false */
+bool Bsp_Uart_RxPop(uint8_t *byte);
+
 #endif /* BSP_UART_H */

@@ -14,6 +14,8 @@
  */
 #include "bsp_uart.h"
 
+#include "ringbuf.h"
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,7 +26,16 @@
 /* 160 字节 @115200 约 14ms，给 100ms 足够；超时只是放弃发送，不会死等 */
 #define BSP_UART_TX_TIMEOUT_MS   100U
 
+/* 接收环形缓冲：控制盒 20Hz 发 15 字节，256 字节能吸收好几秒的突发 */
+#define BSP_UART_RX_RING_SIZE    256U
+
 static UART_HandleTypeDef *s_huart;   /* 由 Bsp_Uart_Init 绑定 */
+
+/* ---- 接收侧 ---- */
+static uint8_t  s_rx_storage[BSP_UART_RX_RING_SIZE];
+static RingBuf  s_rx_ring;
+static uint8_t  s_rx_byte;            /* 单字节中断接收的落脚点 */
+static bool     s_rx_started;
 
 void Bsp_Uart_Init(UART_HandleTypeDef *huart)
 {
@@ -68,4 +79,43 @@ void Bsp_Uart_Printf(const char *fmt, ...)
 
     (void)HAL_UART_Transmit(s_huart, (uint8_t *)buf, (uint16_t)n,
                             BSP_UART_TX_TIMEOUT_MS);
+}
+
+void Bsp_Uart_StartRx(void)
+{
+    if ((s_huart == NULL) || s_rx_started) {
+        return;
+    }
+
+    RingBuf_Init(&s_rx_ring, s_rx_storage, BSP_UART_RX_RING_SIZE);
+    s_rx_started = true;
+    (void)HAL_UART_Receive_IT(s_huart, &s_rx_byte, 1U);
+}
+
+bool Bsp_Uart_RxPop(uint8_t *byte)
+{
+    return RingBuf_Pop(&s_rx_ring, byte);
+}
+
+/**
+ * @brief 接收到 1 字节：入环形缓冲，然后立刻重新挂接收
+ * @note  这个函数在中断上下文里执行，只做搬运，不做解析。
+ */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == s_huart) {
+        (void)RingBuf_Push(&s_rx_ring, s_rx_byte);
+        (void)HAL_UART_Receive_IT(s_huart, &s_rx_byte, 1U);
+    }
+}
+
+/**
+ * @brief 串口错误（溢出/噪声/帧错误）：重新挂接收
+ * @note  HAL 在出错时会中止接收；不重新挂的话，串口从此再也收不到数据。
+ */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == s_huart) {
+        (void)HAL_UART_Receive_IT(s_huart, &s_rx_byte, 1U);
+    }
 }

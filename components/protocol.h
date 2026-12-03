@@ -50,10 +50,43 @@ typedef struct {
     uint8_t payload[PROTO_MAX_PAYLOAD];
 } ProtoFrame;
 
+/* ==========================================================================
+ * 多链路解析器实例
+ * ==========================================================================
+ * 原来解析状态是文件级 static，全工程只有一个。接上 A2 控制盒之后，
+ * USB（上位机）与 USART2（控制盒）会同时有字节进来，共用一个状态机必然互相踩、
+ * 解析全乱。所以把状态收进 ProtoCtx，一条链路一个实例：
+ *
+ *   ProtoCtx s_ctx_usb;    // 上位机走 USB
+ *   ProtoCtx s_ctx_uart;   // 控制盒走 USART2
+ *
+ * 两路各自独立同步、独立校验，解析出的帧最后交给同一个 App_HandleFrame()，
+ * 上层完全感觉不到差别——这正是任务书 4.2"传输层与协议分离"的延伸。
+ */
+
+/* 接收帧队列深度：满了丢最旧的一帧 */
+#define PROTO_QUEUE_LEN   8U
+
+typedef struct {
+    /* ---- 解析状态机 ---- */
+    uint8_t state;                                      /* 取值见 protocol.c 的 RxState */
+    uint8_t type;                                       /* 本帧类型 */
+    uint8_t len;                                        /* 本帧载荷长度 */
+    uint8_t idx;                                        /* 载荷已收几个字节 */
+    uint8_t payload[PROTO_MAX_PAYLOAD];                 /* 载荷暂存 */
+    uint8_t crc_buf[PROTO_HEADER_LEN + PROTO_MAX_PAYLOAD];
+
+    /* ---- 解析出的完整帧队列（环形） ---- */
+    ProtoFrame queue[PROTO_QUEUE_LEN];
+    uint8_t q_head;                                     /* 写指针 */
+    uint8_t q_tail;                                     /* 读指针 */
+    uint8_t q_count;                                    /* 队列中帧数 */
+} ProtoCtx;
+
 /* ---- 解析：喂字节、取帧 ---- */
-void Proto_Reset(void);
-void Proto_FeedByte(uint8_t byte);          /* 传输层每收到一个字节就调一次 */
-bool Proto_PopFrame(ProtoFrame *frame);     /* 主循环取一帧，非阻塞，没帧返回 false */
+void Proto_Init(ProtoCtx *ctx);
+void Proto_FeedByte(ProtoCtx *ctx, uint8_t byte);      /* 传输层每收到一个字节就调一次 */
+bool Proto_PopFrame(ProtoCtx *ctx, ProtoFrame *frame); /* 主循环取一帧，非阻塞 */
 
 /* ---- 组帧 ---- */
 uint8_t  Proto_Crc8(const uint8_t *data, uint16_t len);

@@ -173,6 +173,13 @@ static int16_t  s_pitch_01deg;       /* 末端俯仰角，没传感器时恒为 
 static bool     s_calib_pending;     /* 已收到 0x33，等校准结束后回 0x01 */
 #endif
 
+/* 两条链路各一个解析器实例：
+ *   USB   —— 上位机
+ *   UART  —— A2 控制盒（USART2）
+ * 两路字节同时到达时各自独立同步，不会互相踩状态机。 */
+static ProtoCtx s_ctx_usb;
+static ProtoCtx s_ctx_uart;
+
 /* 按键消抖 */
 static uint8_t  s_key_raw_prev = 1U; /* 上一圈的原始电平 */
 static uint8_t  s_key_stable   = 1U; /* 消抖后的稳定电平 */
@@ -658,7 +665,15 @@ void App_Init(void)
 #endif
 
     USB_TRANSPORT->init();
-    Proto_Reset();
+
+#if (APP_HAS_USART == 1)
+    /* USART2 作为第二条协议链路：接收 A2 控制盒发来的帧 */
+    Bsp_Uart_StartRx();
+#endif
+
+    Proto_Init(&s_ctx_usb);
+    Proto_Init(&s_ctx_uart);
+
     Arm_Init();
 
 #if (APP_HAS_IMU == 1)
@@ -698,15 +713,25 @@ void App_Loop(void)
     ProtoFrame frame;
     uint32_t now;
 
-    /* 1. 收：把传输层收到的字节喂给解析器（非阻塞，能收多少收多少） */
+    /* 1. 收：两条链路各自喂进自己的解析器（非阻塞，能收多少收多少） */
     while (USB_TRANSPORT->rx_pop(&byte)) {
-        Proto_FeedByte(byte);
+        Proto_FeedByte(&s_ctx_usb, byte);
     }
+#if (APP_HAS_USART == 1)
+    while (Bsp_Uart_RxPop(&byte)) {
+        Proto_FeedByte(&s_ctx_uart, byte);
+    }
+#endif
 
-    /* 2. 处理：已经把完整帧排好队了，逐帧分发 */
-    while (Proto_PopFrame(&frame)) {
+    /* 2. 处理：两条链路解析出的完整帧都交给同一个分发函数 */
+    while (Proto_PopFrame(&s_ctx_usb, &frame)) {
         App_HandleFrame(&frame);
     }
+#if (APP_HAS_USART == 1)
+    while (Proto_PopFrame(&s_ctx_uart, &frame)) {
+        App_HandleFrame(&frame);
+    }
+#endif
 
     now = Sys_Time_Ms();
 
